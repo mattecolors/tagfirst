@@ -1064,7 +1064,7 @@ ok = "unknown"
 [[guess]]
 names = ["*zeroize*", "*secure_zero*", "*secure_wipe*", "*secure_erase_ram*", "*memzero*", "*secure_clear*"]
 kind = "wipe"
-out = 0
+out = "*"
 
 [[guess]]
 names = ["*trng*", "*csprng*", "*secure_rand*", "*get_random*", "*random_bytes*", "*generate_random*", "*rng_fill*", "*rng_generate*"]

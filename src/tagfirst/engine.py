@@ -73,7 +73,6 @@ class Engine:
         self.stack: list[Frame] = []
         self.checks: dict[Pos, tuple[str, str, frozenset]] = {}  # verification calls seen: name, where the answer is, data
         self.consumed: set[Pos] = set()  # ...whose outcome something looked at
-        self.region_names: dict[int, str] = {}
         self.declared: dict[str, Pos] = {}
         self.bounded_fields: dict[tuple[str, str], Pos] = {}  # struct fields some branch limits
         self.wiped_by_hand: set[str] = set()  # objects cleared by a volatile store
@@ -322,7 +321,7 @@ class Engine:
         if isinstance(e, Const):
             v = number(e.value)
             if ir.names_an_address(e):
-                v = v.but(region=self._region(e))
+                v = v.but(region=e.name)
             return v
         if isinstance(e, Str):
             return Value(ptrs=frozenset([Ptr(("$str", e.text))]))
@@ -342,9 +341,6 @@ class Engine:
         if isinstance(e, Bin):
             return self._binary(e, st)
         return UNKNOWN
-
-    def _region(self, c: Const) -> str:
-        return c.name if c.value >= OPAQUE else self.region_names.setdefault(c.value, c.name)
 
     def load(self, e: Expr, st: State) -> Value:
         t = e.type
@@ -1135,6 +1131,11 @@ def _tighten(v: Value, by: Value) -> Value:
 
 def decide(op: str, a: Value, b: Value) -> bool | None:
     """True or False if the ranges settle the comparison, None if they do not."""
+    for x, y in ((a, b), (b, a)):
+        if x.ptrs and y.exact == 0 and op in ("==", "!="):
+            # The address of a real object is never null.
+            named = all(p.loc[-1] != "*" and not p.loc[0].startswith("heap:") for p in x.ptrs)
+            return op == "!=" if named else None
     if a.exact is not None and b.exact is not None:
         named = (a.exact >= OPAQUE) + (b.exact >= OPAQUE)
         if named == 0 or (named == 2 and op in ("==", "!=")):

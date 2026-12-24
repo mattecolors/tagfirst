@@ -181,7 +181,7 @@ class Rules:
             self.verified_later.add(pos)
             if "FROMFLASH" not in data.labels:
                 late = Step(ins.pos, f"{ins.name}() only checks it here")
-                self.report("verify-after-use", pos, f"{cell.region} is programmed before {ins.name}() has run",
+                self.report("verify-after-use", pos, f"{cell.region or 'flash'} is programmed before {ins.name}() has run",
                             Value(taint=cell.taint, trace=(*cell.trace, late)), check="tamper", data=cell.taint)
 
     def _reread(self, v: Value, st: State) -> str | None:

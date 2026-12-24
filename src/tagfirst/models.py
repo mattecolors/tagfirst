@@ -453,8 +453,9 @@ class Models:
     # C library
 
     def do_wipe(self, spec, ins, args, st):
-        for p in self.engine.targets(args[spec.out]):
-            st.replace_tree(p.loc, Value(0, 0, const=True))
+        for i in self.pointers(ins) if spec.out == "*" else [spec.out]:
+            for p in self.engine.targets(args[i]):
+                st.replace_tree(p.loc, Value(0, 0, const=True))
         return self.ret(ins, UNKNOWN, st)
 
     def do_memset(self, spec, ins, args, st):

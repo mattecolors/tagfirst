@@ -27,6 +27,7 @@ NOISE = re.compile(
     rb"\b(__packed|__weak|__WEAK|__STATIC_INLINE|__STATIC_FORCEINLINE|WOLFSSL_API|WOLFSSL_LOCAL"
     rb"|__ramfunc|RAMFUNCTION|IRAM_ATTR|MBEDTLS_CHECK_RETURN_CRITICAL|PACKED|__IO|__IM|__OM|__IOM)\b"
 )
+ATTRIBUTE = re.compile(rb"__attribute__\s*\(\((?:[^()]|\([^()]*\))*\)\)")
 NOISE_WITH = {b"__STATIC_INLINE": b"static", b"__STATIC_FORCEINLINE": b"static",
               b"__IO": b"volatile", b"__IM": b"volatile", b"__OM": b"volatile", b"__IOM": b"volatile"}
 
@@ -75,7 +76,11 @@ def _blank_noise(data: bytes) -> bytes:
     def sub(m: re.Match) -> bytes:
         word = m.group(1)
         return NOISE_WITH.get(word, b"").ljust(len(word))[:len(word)]
-    return NOISE.sub(sub, data)
+
+    def attribute(m: re.Match) -> bytes:
+        keep = b"packed" in m.group(0)
+        return m.group(0) if keep else re.sub(rb"[^\n]", b" ", m.group(0))
+    return ATTRIBUTE.sub(attribute, NOISE.sub(sub, data))
 
 
 class Project:
