@@ -1,7 +1,7 @@
-"""Summarises triage.csv: every finding on eight public competition designs, judged by hand.
+"""Summarises triage.csv: every finding on public competition designs, judged one at a time by a language model.
 
 The projects are lettered on purpose. The designs were cloned, never built or run,
-and nobody has checked these verdicts but the author.
+and no person has checked these verdicts.
 
   real      the statement is right and the code should change
   harmless  the statement is right but nothing follows from it (test vectors, desktop tools)

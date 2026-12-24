@@ -1,4 +1,4 @@
-/* Held out: written after the tag rules-frozen, and not used to change a rule. */
+/* Written after the tag rules-frozen. The analyzer changed after these were first run. */
 #include "../dev/fw.h"
 
 typedef enum { MSG_OK = 0, MSG_BAD_TAG = 3, MSG_SHORT = 4 } msg_status_t;

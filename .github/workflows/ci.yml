@@ -20,6 +20,7 @@ jobs:
         run: |
           python eval/score.py
           python eval/score.py corpus/heldout
+          python eval/score.py corpus/fresh
           python eval/score.py --range
 
   scan:

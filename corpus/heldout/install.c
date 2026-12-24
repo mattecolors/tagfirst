@@ -1,4 +1,4 @@
-/* Held out: written after the tag rules-frozen, and not used to change a rule. */
+/* Written after the tag rules-frozen. The analyzer changed after these were first run. */
 #include "../dev/fw.h"
 
 #define SLOT_A_ADDR 0x10010000

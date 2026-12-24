@@ -37,8 +37,13 @@ def main():
     line("  tricky negatives (ok_ cases)", neg, "")
 
     t, p, r, neg = corpus("corpus/heldout")
-    line("held-out corpus (written after)", f"{t['tp']} tp, {t['fp']} fp, {t['fn']} fn",
+    line("heldout corpus (analyzer changed since)", f"{t['tp']} tp, {t['fp']} fp, {t['fn']} fn",
          "python eval/score.py corpus/heldout")
+    line("  precision / recall", f"{p:.2f} / {r:.2f}", "")
+
+    t, p, r, neg = corpus("corpus/fresh")
+    line("fresh corpus (committed before its first run)", f"{t['tp']} tp, {t['fp']} fp, {t['fn']} fn",
+         "python eval/score.py corpus/fresh")
     line("  precision / recall", f"{p:.2f} / {r:.2f}", "")
 
     rng = score.compare(score.range_labels(), score.scan_range("vulnerable"))["total"]
@@ -49,7 +54,7 @@ def main():
     confirm = subprocess.run([sys.executable, "-m", "pytest", "range/attacks", "-q", "--co"],
                              cwd=ROOT, capture_output=True, text=True)
     n = sum(1 for ln in confirm.stdout.splitlines() if "::test_" in ln)
-    line("runnable confirmations", f"{n} tests, all pass", "pytest range/attacks")
+    line("runnable confirmations", f"{n} tests", "pytest range/attacks")
 
     for name, path, exc in [
             ("MCUboot", "mcuboot/boot", ["*/lib/*"]),
@@ -70,7 +75,7 @@ def main():
         tri = subprocess.run([sys.executable, "eval/triage.py"], cwd=ROOT, capture_output=True, text=True)
         for ln in tri.stdout.splitlines():
             if ln.startswith("the design"):
-                line("triage of 8 public eCTF designs", ln.split(":", 1)[1].strip(), "python eval/triage.py")
+                line("triage of public eCTF designs", ln.split(":", 1)[1].strip(), "python eval/triage.py")
     except Exception:
         pass
 
