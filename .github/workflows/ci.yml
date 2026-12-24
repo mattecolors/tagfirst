@@ -1,0 +1,41 @@
+name: ci
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install -e .[test]
+      - name: analyzer tests
+        run: pytest tests -q
+      - name: range confirmations
+        run: pytest range/attacks -q
+      - name: corpus scores
+        run: |
+          python eval/score.py
+          python eval/score.py corpus/heldout
+          python eval/score.py --range
+
+  scan:
+    # Example of running tagfirst as a GitHub code-scanning step. It scans the
+    # practice firmware here; point it at your own source and set fail-on as you like.
+    runs-on: ubuntu-latest
+    permissions:
+      security-events: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install -e .
+      - run: tagfirst range/vulnerable range/common range/sim/hal.h --root range -f sarif -o tagfirst.sarif
+      - uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: tagfirst.sarif
+        continue-on-error: true
