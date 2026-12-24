@@ -152,7 +152,7 @@ def join_values(a: Value, b: Value) -> Value:
         capped=(a.capped or not a.taint) and (b.capped or not b.taint),
         taint=a.taint | b.taint, origin=a.origin | b.origin, hashed=a.hashed | b.hashed,
         labels=a.labels | b.labels, const=a.const and b.const, ptrs=a.ptrs | b.ptrs,
-        region=a.region if a.region == b.region else None,
+        region=a.region if a.region == b.region or b.region is None else b.region if a.region is None else None,
         used=a.used | b.used, checks=a.checks | b.checks,
         lit=a.lit if a.lit == b.lit else None, trace=source.trace)
 

@@ -1,0 +1,15 @@
+# The two functions in the simulated HAL whose names tagfirst would not guess.
+
+[[api]]
+names = ["cpu_jump", "cpu_jump_ram"]
+kind = "boot"
+addr = 0
+
+# Written for the fixed variant, since TinyCrypt has no password hash.
+[[api]]
+names = ["pbkdf2_sha256"]
+kind = "kdf"
+out = 0
+in = 1
+salt = 3
+iterations = 4

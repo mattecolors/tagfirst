@@ -280,11 +280,16 @@ class Models:
         return self.ret(ins, self.outcome(ins, ids, spec.ok, st, data), st)
 
     def do_stream(self, spec, ins, args, st):
-        """CTR encrypts and decrypts with the same call. Data that came from outside or
-        from storage is being decrypted; otherwise the names around the call decide."""
+        """CTR encrypts and decrypts with the same call. Go by the names around it first,
+        then by the data: what came from outside or from storage is being decrypted."""
         data = self.engine.pointee(args[spec["in"]], st)
-        decrypting = data.origin or data.labels & {"FROMFLASH", "STORED"} or any(
-            words(f.fn.name) & {"decrypt", "dec", "decipher", "unseal", "decode"} for f in self.engine.stack)
+        around = frozenset().union(*(words(f.fn.name) for f in self.engine.stack))
+        if around & {"decrypt", "dec", "decipher", "unseal", "decode"}:
+            decrypting = True
+        elif around & ({"encrypt", "enc", "seal"} | self.engine.apis.names["sends"]):
+            decrypting = False
+        else:
+            decrypting = data.origin or data.labels & {"FROMFLASH", "STORED"}
         return (self.do_decrypt if decrypting else self.do_encrypt)(spec, ins, args, st)
 
     def _output_length(self, spec, ins, args, st) -> None:

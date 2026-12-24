@@ -162,6 +162,8 @@ class Rules:
             return
         elif v.labels & {"WEAKRNG", "TIME"}:
             self._weak_random(ins.pos, name, v)
+        elif (self.e.apis.find(self.e.frame.fn.name, len(self.e.frame.fn.params)) or {}).get("kind") == "kdf":
+            return  # the inside of a password hash is where a weak key is supposed to go
         elif v.labels & {"WEAKKDF", "UID"} or any(self.e.apis.is_a("low_entropy", n) for n in ir.names_in(expr)):
             self.report("weak-kdf", ins.pos, f"{name} comes from data that can be guessed or looked up", v,
                         f"used as the key in {ins.name}()")
@@ -227,6 +229,8 @@ class Rules:
         image = self.e.pointee(target, st)
         if image is target:
             return
+        if target.region and st.objs.get("@" + target.region) and self.e.apis.region_is("boot", target.region):
+            return  # judged when it was programmed
         if image.taint:
             region_again = self._reread(image, st)
             if region_again:
@@ -260,7 +264,8 @@ class Rules:
                 st.put(("!vercheck",), Value(1, 1, taint=x.taint, trace=(*x.trace, note)))
         for x, y in ((va, vb), (vb, va)):
             if "WRAP" in x.labels and x.taint and not y.taint:
-                st.put(("!wrapcheck",), Value(1, 1, taint=x.taint))
+                limit = y.exact if y.exact is not None and y.exact < OPAQUE else None
+                st.put(("!wrapcheck", limit), Value(1, 1, taint=x.taint))
         for pos in va.checks | vb.checks:
             for where, new, _ in self.either_way.get(pos, ()):
                 st.put(where, new)
@@ -363,9 +368,6 @@ class Rules:
             self._offset(ins, dst, dst_expr)
         if not size.taint:
             return
-        seen = st.get(("!wrapcheck",))
-        if seen is not None and size.taint <= seen.taint:
-            return
         name = show(size_expr)
         bare = _strip(size_expr)
         extra = {"check": "length", "data": size.taint}
@@ -376,6 +378,11 @@ class Rules:
         if heap and all(h is not None and size.taint <= h for h in heap):
             return
         room = min(rooms) if rooms and None not in rooms else None
+        for (limit,), seen in (st.objs.get("!wrapcheck") or {}).items():
+            # The check that wraps has been reported. This use is the same bug, unless
+            # the check would have been too loose even without wrapping.
+            if size.taint <= seen.taint and (limit is None or room is None or limit <= room):
+                return
         note = f"{ins.name}() uses {name} as its byte count"
         if "UNDER" in size.labels:
             self.report("length-overflow", ins.pos, f"{name} is the result of a subtraction that can go below zero", size,

@@ -979,6 +979,8 @@ class Engine:
         cache = self.summaries.setdefault((fn.name, fn.file), {})
         if frame.depth >= MAX_DEPTH or any(f.fn is fn for f in self.stack):
             return self.unknown_call(ins, args, st)
+        for v in args:
+            self.consumed |= v.checks
         entry = self._entry_state(fn, ins, args, st)
         key = frozenset((obj, frozenset(c.items())) for obj, c in entry.objs.items())
         summary = cache.get(key)
