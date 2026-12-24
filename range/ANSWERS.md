@@ -23,4 +23,4 @@ Seventeen bugs are planted in `vulnerable/`. Try to find them yourself before re
 | vulnerable/debug.c:38 | secret-not-wiped | The session key is cleared by a `memset` nothing reads afterwards, so the compiler may drop it. | `secure_wipe`, which writes through a volatile pointer. |
 | vulnerable/debug.c:45 | secret-logged | The session key is printed on the debug port. | Not printed. |
 | vulnerable/debug.c:47 | weak-kdf | The session key is one SHA-256 of a four-digit PIN. | PBKDF2 with a per-unit salt. Four digits is still a small space; see the note in the README. |
-| vulnerable/debug.c:63 | signed-length | A signed count is compared only with its upper limit. | Unsigned count. |
+| vulnerable/debug.c:64 | signed-length | A signed count is compared only with its upper limit. | Unsigned count. |

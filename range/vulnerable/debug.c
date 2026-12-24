@@ -55,10 +55,12 @@ int maintenance_login(void) {
 
 void flight_log_read(void) {
     int16_t count;
+    uint8_t out[512];
     uart_read(&count, sizeof(count));
-    if (count > (int)sizeof(flight_log)) {
+    if (count > (int)sizeof(out)) {
         reply(ST_ERR);
         return;
     }
-    uart_write(flight_log, count);
+    memcpy(out, flight_log, count);
+    uart_write(out, count);
 }

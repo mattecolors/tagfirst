@@ -561,9 +561,16 @@ class Rules:
                 continue
             if f.rule in ("unverified-image", "unauth-crypto") and f.data and any(f.data <= r.data for r in root_causes):
                 continue
-            key = (f.rule, f.pos.file, f.pos.line) if f.rule != "rollback" else (f.rule, f.pos.file, f.function)
+            if f.rule in ("tainted-length", "length-overflow", "signed-length") and f.data:
+                # One unchecked length can reach several copies in a function; report it once.
+                key = (f.rule, f.pos.file, f.function, f.data)
+            elif f.rule == "rollback":
+                key = (f.rule, f.pos.file, f.function)
+            else:
+                key = (f.rule, f.pos.file, f.pos.line)
             old = best.get(key)
-            if old is None or len({s.pos.file for s in f.steps}) > len({s.pos.file for s in old.steps}):
+            if old is None or (f.pos.line < old.pos.line if key[0] in ("tainted-length", "length-overflow", "signed-length")
+                               else len({s.pos.file for s in f.steps}) > len({s.pos.file for s in old.steps})):
                 best[key] = f
         return sorted(best.values(), key=lambda f: (f.pos.file, f.pos.line, f.rule))
 
