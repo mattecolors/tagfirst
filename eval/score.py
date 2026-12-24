@@ -18,6 +18,7 @@ from tagfirst.apis import Apis
 from tagfirst.engine import Engine
 from tagfirst.project import Project
 from tagfirst.rules import RULES
+from tagfirst.scan import scan as run_scan
 
 ROOT = Path(__file__).resolve().parent.parent
 LABEL = re.compile(r"//\s*expect:\s*([\w\-, ]+)")
@@ -50,8 +51,18 @@ def scan(folder: Path) -> set[tuple[str, int, str]]:
     return found
 
 
-def score(folder: Path) -> dict:
-    want, got = labels(folder), scan(folder)
+def range_labels() -> set[tuple[str, int, str]]:
+    rows = re.findall(r"^\| (vulnerable/\S+):(\d+) \| ([\w-]+) \|", (ROOT / "range/ANSWERS.md").read_text(), re.M)
+    return {(f"range/{file}", int(line), rule) for file, line, rule in rows}
+
+
+def scan_range(variant: str) -> set[tuple[str, int, str]]:
+    base = ROOT / "range"
+    result = run_scan([base / variant, base / "common", base / "sim/hal.h"], base)
+    return {(f"range/{f.pos.file}", f.pos.line, f.rule) for f in result.findings}
+
+
+def compare(want: set, got: set) -> dict:
     unknown = {r for _, _, r in want} - set(RULES)
     if unknown:
         raise SystemExit(f"unknown rule in a label: {unknown}")
@@ -62,8 +73,11 @@ def score(folder: Path) -> dict:
     total = Counter()
     for r in rows.values():
         total.update(r)
-    return {"rules": rows, "total": dict(total), "negatives": negatives(folder),
-            "missed": sorted(want - got), "extra": sorted(got - want)}
+    return {"rules": rows, "total": dict(total), "missed": sorted(want - got), "extra": sorted(got - want)}
+
+
+def score(folder: Path) -> dict:
+    return compare(labels(folder), scan(folder)) | {"negatives": negatives(folder)}
 
 
 def ratio(a: int, b: int) -> str:
@@ -73,16 +87,24 @@ def ratio(a: int, b: int) -> str:
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("folder", nargs="?", default="corpus/dev")
+    ap.add_argument("--range", action="store_true", help="score the practice firmware against range/ANSWERS.md")
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args()
-    result = score(ROOT / args.folder)
+    if args.range:
+        result = compare(range_labels(), scan_range("vulnerable"))
+        result["fixed_variant_findings"] = sorted(scan_range("fixed"))
+    else:
+        result = score(ROOT / args.folder)
     if args.json:
         print(json.dumps(result, indent=1))
         return
     print(f"{'rule':<18} {'tp':>3} {'fp':>3} {'fn':>3}  precision  recall")
     for rule, r in [*result["rules"].items(), ("total", result["total"])]:
         print(f"{rule:<18} {r['tp']:>3} {r['fp']:>3} {r['fn']:>3}  {ratio(r['tp'], r['fp']):>9}  {ratio(r['tp'], r['fn']):>6}")
-    print(f"negative cases (ok_ functions): {result['negatives']}")
+    if args.range:
+        print(f"findings on the fixed variant: {len(result['fixed_variant_findings'])}")
+    else:
+        print(f"negative cases (ok_ functions): {result['negatives']}")
     for name in ("missed", "extra"):
         for file, line, rule in result[name]:
             print(f"{name}: {file}:{line} {rule}")
