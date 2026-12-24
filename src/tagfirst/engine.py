@@ -1113,8 +1113,9 @@ class Engine:
 
 def _overwritten(old: Value, now: Value) -> bool:
     """True if `now` is a different value than when `old` was recorded, not just a
-    narrower range of the same one."""
-    if is_fact := old is ABSENT_FACT:
+    narrower range of the same one. Range is what the fact refines, so it is ignored;
+    provenance changing means the location was written since."""
+    if old is ABSENT_FACT:
         return now != old
     return (old.taint, old.const, old.region, old.ptrs, old.labels - {"VAGUE"}) != \
            (now.taint, now.const, now.region, now.ptrs, now.labels - {"VAGUE"})
