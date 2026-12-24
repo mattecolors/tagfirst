@@ -1,0 +1,598 @@
+"""The checks themselves. The engine and models call in here at the moments that matter."""
+
+from __future__ import annotations
+
+import math
+from collections import Counter
+from dataclasses import dataclass, field
+
+from . import ir
+from .domain import NONE, State, Step, Value, number
+from .ir import Assign, Bin, Call, Cast, Const, Deref, Expr, Pos, Str, show
+from .lower import COMPARE, OPAQUE
+
+
+@dataclass(frozen=True)
+class Rule:
+    id: str
+    cwe: int
+    severity: str  # high, medium, low
+    title: str
+    why: str
+    fix: str
+
+
+RULES = {r.id: r for r in [
+    Rule("nonce-reuse", 323, "high", "Nonce or IV repeats under the same key",
+         "Two messages encrypted with the same key and nonce share a keystream. XOR of the ciphertexts is XOR of the plaintexts, and for GCM or Poly1305 the forgery key leaks as well.",
+         "Give every message its own nonce: a counter kept in flash and advanced before use, or 12 random bytes from the TRNG, sent alongside the ciphertext."),
+    Rule("unauth-crypto", 353, "high", "Encrypted data is trusted or sent without authentication",
+         "CTR, CBC and plain ChaCha20 hide data but do not protect it. Flipping a ciphertext bit flips the same plaintext bit, so an attacker can edit what the firmware acts on.",
+         "Use an AEAD (AES-GCM, AES-CCM, ChaCha20-Poly1305), or MAC the ciphertext and check the MAC before touching the plaintext."),
+    Rule("unverified-image", 347, "high", "Data from outside is installed or executed without a passing signature check",
+         "Whoever can write to the update channel can run their own code on the device.",
+         "Verify a signature or MAC over the whole image and everything that describes it, and return on failure before this point."),
+    Rule("verify-ignored", 252, "high", "Result of a signature or MAC check is never used",
+         "The check runs, but a forged image continues down the same path as a genuine one.",
+         "Test the result and stop on anything other than success. If the library reports the answer through an out argument, test that too."),
+    Rule("verify-after-use", 696, "high", "Image is written over before it has been checked",
+         "By the time the check fails the old image is gone. A reset between the write and the check leaves the unchecked image installed.",
+         "Check first and write second, or write to a staging slot and copy only after the check passes."),
+    Rule("verify-toctou", 367, "high", "Checked copy and used copy are read separately",
+         "The data is verified from one read of external memory and then used from another. Anyone on that bus can answer the two reads differently.",
+         "Read once into internal RAM, verify that copy, and use that same copy."),
+    Rule("rollback", 1328, "medium", "Update can be installed without a working version check",
+         "An old release with a known hole still carries a valid signature. Without a check it can be put back.",
+         "Compare a version covered by the signature with a stored minimum, reject anything lower, and raise the minimum after a successful install."),
+    Rule("hardcoded-key", 321, "high", "Secret key is compiled into the firmware",
+         "Anyone who reads one device's flash, or a leaked binary, has the key for all of them.",
+         "Provision keys per device at build or manufacture and keep them out of the source tree. For verifying updates use a public-key signature, so the device holds nothing secret."),
+    Rule("weak-kdf", 916, "medium", "Key is derived from something guessable",
+         "A single hash of a PIN, serial number or constant can be searched offline at billions of guesses per second.",
+         "Start from a random key, or use PBKDF2 with a high iteration count, a per-device salt and an attempt limit."),
+    Rule("timing-compare", 208, "medium", "Secret compared with an early-exit comparison",
+         "memcmp and strcmp stop at the first wrong byte, so response time tells an attacker how much of a guess was right.",
+         "Use a comparison that always reads every byte, such as mbedtls_ct_memcmp or wolfCrypt's ConstantCompare."),
+    Rule("tainted-length", 787, "high", "Length from outside is used without a sufficient bound",
+         "The sender picks how many bytes are copied. A larger value than the buffer holds overwrites what sits after it, usually the return address.",
+         "Reject the message if the length is greater than the size of the destination, before the first byte is copied."),
+    Rule("length-overflow", 190, "high", "Length arithmetic can wrap around",
+         "32-bit arithmetic wraps silently, so a huge length can turn into a small one that passes the check.",
+         "Compare without adding: `len > MAX - offset` instead of `len + offset > MAX`. Before subtracting, check that the length is at least that large."),
+    Rule("signed-length", 195, "high", "Length from outside is checked as a signed number",
+         "A negative value passes `len > MAX` and becomes a very large size_t when it reaches the copy.",
+         "Use an unsigned type for lengths, or reject negative values too."),
+    Rule("secret-not-wiped", 226, "low", "Key material is left in RAM",
+         "The bytes stay on the stack after the function returns, where a debug port, crash dump or over-read can pick them up.",
+         "Clear the buffer on every return path with a function the compiler may not remove (mbedtls_platform_zeroize, wc_ForceZero, explicit_bzero)."),
+    Rule("secret-logged", 532, "medium", "Secret is printed",
+         "Debug output goes to the same UART an attacker has clipped onto.",
+         "Remove the print, or print a truncated hash if you need to tell keys apart."),
+    Rule("weak-rng", 338, "high", "Security value comes from a predictable generator",
+         "rand() and clock values can be reproduced by anyone who knows roughly when the device booted.",
+         "Use the chip's TRNG, or a DRBG seeded from it."),
+]}
+SEVERITY_ORDER = {"high": 0, "medium": 1, "low": 2}
+MIN_ITERATIONS = 10_000
+
+
+@dataclass
+class Finding:
+    rule: str
+    pos: Pos
+    function: str
+    message: str
+    steps: list[Step]
+    cwe: int = 0
+    extra: dict = field(default_factory=dict)
+    # Innermost read sites of the data involved, used to spot two reports of one bug.
+    data: frozenset = NONE
+
+    @property
+    def info(self) -> Rule:
+        return RULES[self.rule]
+
+
+class Rules:
+    def __init__(self, engine):
+        self.e = engine
+        self.either_way: dict[Pos, tuple] = {}
+        self.key_sinks: set[str] = set()
+        self.verified_later: set[Pos] = set()
+
+    # Reporting
+
+    def report(self, rule: str, pos: Pos, message: str, value: Value | None = None,
+               note: str = "", cwe: int = 0, data: frozenset = NONE, **extra) -> None:
+        frame = self.e.frame
+        if not frame.final:
+            return
+        steps = list(value.trace) if value is not None else []
+        if note:
+            steps.append(Step(pos, note))
+        frame.findings.append(Finding(rule, pos, frame.fn.name, message, steps, cwe or RULES[rule].cwe,
+                                      extra, frozenset(o.site[-1] for o in data)))
+
+    def _where_from(self, v: Value) -> str:
+        names = sorted({self.e.sites[o.site].what for o in v.taint or v.origin if o.site in self.e.sites})
+        return names[0] if names else "outside"
+
+    # Nonces and keys
+
+    def nonce(self, ins: Call, expr: Expr, v: Value, owner, encrypting: bool) -> None:
+        name = show(expr).lstrip("&")
+        same_key = [p for p, k in v.used if k == owner or k is None or owner is None]
+        if v.const:
+            what = "all zero" if v.exact == 0 else "a compile-time constant"
+            self.report("nonce-reuse", ins.pos, f"{name} is {what}, so every message uses the same nonce", v,
+                        f"used as the nonce in {ins.name}()", check="nonce")
+        elif same_key and encrypting:
+            first = min(same_key, key=lambda p: (p.file, p.line))
+            again = "each time round the loop" if first == ins.pos else f"already used at line {first.line}"
+            self.report("nonce-reuse", ins.pos, f"{name} is not changed between encryptions ({again})", v,
+                        f"used as the nonce in {ins.name}()", check="nonce")
+        elif encrypting and "RAMCTR" in v.labels and not v.labels & {"RNG", "STORED", "FROMFLASH"}:
+            self.report("nonce-reuse", ins.pos, f"{name} is built from a counter that restarts at every boot", v,
+                        f"used as the nonce in {ins.name}()", check="nonce")
+        elif v.labels & {"WEAKRNG", "TIME"} and not v.labels & {"RNG"}:
+            self._weak_random(ins.pos, name, v)
+
+    def _weak_random(self, pos: Pos, name: str, v: Value) -> None:
+        at = v.trace[0].pos if v.trace else pos
+        self.report("weak-rng", at, f"{name} is filled from a predictable source", v, f"used for {name}")
+
+    def key(self, ins: Call, expr: Expr, v: Value, st: State, through_kdf: bool = False) -> None:
+        name = show(expr).lstrip("&")
+        for p in self.e.targets(self.e.eval(expr, st)):
+            self.key_sinks.add(p.loc[0])
+        if v.const:
+            at = v.trace[0].pos if v.trace and v.trace[0].pos.line else ins.pos
+            self.report("hardcoded-key", at, f"{name} is a constant in the source and is used as a key", v,
+                        f"used as the key in {ins.name}()")
+        elif through_kdf:
+            return
+        elif v.labels & {"WEAKRNG", "TIME"}:
+            self._weak_random(ins.pos, name, v)
+        elif v.labels & {"WEAKKDF", "UID"} or any(self.e.apis.is_a("low_entropy", n) for n in ir.names_in(expr)):
+            self.report("weak-kdf", ins.pos, f"{name} comes from data that can be guessed or looked up", v,
+                        f"used as the key in {ins.name}()")
+
+    def iterations(self, ins: Call, v: Value) -> None:
+        if v.exact is not None and v.exact < MIN_ITERATIONS:
+            self.report("weak-kdf", ins.pos, f"PBKDF2 runs only {v.exact} iterations", v,
+                        f"{ins.name}() with a low iteration count")
+
+    # Verification order
+
+    def verifying(self, ins: Call, ids: frozenset, data: Value, st: State) -> None:
+        sites = {o.site for o in ids}
+        for (pos, *_), cell in (st.objs.get("!flashed") or {}).items():
+            if cell.hi == 0 or not sites & {o.site for o in cell.taint}:
+                continue
+            self.verified_later.add(pos)
+            if "FROMFLASH" not in data.labels:
+                late = Step(ins.pos, f"{ins.name}() only checks it here")
+                self.report("verify-after-use", pos, f"{cell.region} is programmed before {ins.name}() has run",
+                            Value(taint=cell.taint, trace=(*cell.trace, late)), check="tamper", data=cell.taint)
+
+    def _reread(self, v: Value, st: State) -> str | None:
+        """Region name, if a different read of the same external memory was the one verified."""
+        checked = {self.e.sites[p[0].site].region for p in (st.objs.get("!verified") or {}) if p[0].site in self.e.sites}
+        for o in v.taint:
+            info = self.e.sites.get(o.site)
+            if info and info.region and info.region in checked and info.external:
+                return info.region
+        return None
+
+    def flash_write(self, ins: Call, region: str, data: Value, st: State) -> None:
+        apis = self.e.apis
+        if apis.region_is("staging", region):
+            return
+        fn_words = {"update", "firmware", "image", "install", "fw", "app"}
+        from .apis import words
+        installs = apis.region_is("boot", region) or (region == "?" and bool(words(self.e.frame.fn.name) & fn_words))
+        where = "flash" if region == "?" else region
+        if data.taint:
+            if installs or "PLAIN" in data.labels:
+                st.put(("!flashed", ins.pos), Value(1, 1, taint=data.taint, region=where, trace=(
+                    *data.trace, Step(ins.pos, f"programmed into {where} by {ins.name}()"))))
+            region_again = self._reread(data, st)
+            if region_again and installs:
+                self.report("verify-toctou", ins.pos, f"{where} is filled from a second read of {region_again}, not the "
+                            "one that was verified", data, f"programmed into {where}", check="toctou", data=data.taint)
+            elif "PLAIN" in data.labels:
+                self.report("unauth-crypto", ins.pos, f"decrypted data is stored in {where} with no check on it", data,
+                            f"programmed into {where}", check="tamper", data=data.taint, flash=True)
+            elif installs:
+                self.report("unverified-image", ins.pos, f"{where} is programmed with data from "
+                            f"{self._where_from(data)} that no check has passed", data, f"programmed into {where}",
+                            check="tamper", data=data.taint, flash=True)
+        elif installs and data.origin:
+            self.version(ins, data, st, f"{where} is programmed")
+        if "CIPHER" in data.labels:
+            self.sending(ins, data, st)
+
+    def boot(self, ins: Call, target: Value, st: State) -> None:
+        if target.taint:
+            self.report("unverified-image", ins.pos, "jump target comes from outside", target, "control transfers here",
+                        check="tamper", data=target.taint)
+            return
+        image = self.e.pointee(target, st)
+        if image is target:
+            return
+        if image.taint:
+            region_again = self._reread(image, st)
+            if region_again:
+                self.report("verify-toctou", ins.pos, f"boots a second read of {region_again}, not the one that was "
+                            "verified", image, "control transfers here", check="toctou", data=image.taint)
+            else:
+                self.report("unverified-image", ins.pos, f"boots an image from {self._where_from(image)} on a path "
+                            "where no check has passed", image, "control transfers here", check="tamper", data=image.taint)
+        elif image.origin and "VERCHECKED" not in image.labels:
+            self.version(ins, image, st, "the image is booted")
+
+    def version(self, ins: Call, data: Value, st: State, what: str) -> None:
+        fact = st.get(("!vercheck",))
+        if fact is not None and fact.lo == 1:
+            if fact.taint:
+                self.report("rollback", ins.pos, f"{what} after a version check on a field the signature does not cover",
+                            Value(taint=fact.taint, trace=fact.trace), what, check="rollback")
+            return
+        if fact is not None and fact.hi == 1:
+            message = f"{what} on a path that skips the version comparison"
+        else:
+            message = f"{what} and nothing has compared its version with the installed one"
+        self.report("rollback", ins.pos, message, data, what, check="rollback")
+
+    def assumed(self, a: Expr, op: str, b: Expr, va: Value, vb: Value, st: State) -> None:
+        """Called with the state on the side of a branch where `a op b` holds."""
+        for x, y, ex, ey, good in ((va, vb, a, b, (">", ">=", "==")), (vb, va, b, a, ("<", "<=", "=="))):
+            if op in good and "VERSION" in x.labels and x.origin and y.exact != 0 \
+                    and not (_root(ex) and _root(ex) == _root(ey)):
+                note = Step(self.e.position, f"{show(ex)} is compared with {show(ey)}")
+                st.put(("!vercheck",), Value(1, 1, taint=x.taint, trace=(*x.trace, note)))
+        for x, y in ((va, vb), (vb, va)):
+            if "WRAP" in x.labels and x.taint and not y.taint:
+                st.put(("!wrapcheck",), Value(1, 1, taint=x.taint))
+        for pos in va.checks | vb.checks:
+            for where, new, _ in self.either_way.get(pos, ()):
+                st.put(where, new)
+
+    def branch(self, end: ir.Branch, st: State) -> None:
+        c = end.cond
+        if not isinstance(c, Bin) or c.op not in COMPARE:
+            return
+        for mine, other in ((c.a, c.b), (c.b, c.a)):
+            v = self.e.eval(mine, st)
+            if v.taint and "WRAP" in v.labels and not self.e.eval(other, st).taint and c.op not in ("==", "!="):
+                self.report("length-overflow", end.pos, f"{show(mine)} can wrap past 2^32 and pass this check", v,
+                            f"compared here: {show(c)}", check="length", data=v.taint)
+
+    def returned(self, fn: ir.Function, ins: Call, ret: Value) -> Value:
+        """A project function that reports whether a check passed is itself a check."""
+        def clears(case):
+            return any(w[0] == "!clean" and n.lo == 1 for w, n, _ in case.facts)
+        known = {clears(c) for c in ret.cases}
+        if len(known) == 2 or ret.checks:
+            ids = frozenset(w[1] for c in ret.cases for w, n, _ in c.facts if w[0] == "!clean")
+            self.e.checks.setdefault(ins.pos, (fn.name, "", ids))
+            self.e.consumed |= ret.checks
+            return ret.but(checks=frozenset([ins.pos]))
+        return ret
+
+    # Secrets
+
+    def compare(self, spec, ins: Call, a: Value, b: Value) -> None:
+        if spec.ct:
+            return
+        ea, eb = ins.args[spec.a], ins.args[spec.b]
+        apis = self.e.apis
+        literal = isinstance(ea, Str) or isinstance(eb, Str)
+        if "HASH" in a.labels | b.labels and "MAC" not in a.labels | b.labels:
+            return  # a digest of public data is not a secret
+        reason = None
+        if "MAC" in a.labels | b.labels:
+            reason = "a computed MAC"
+        elif "SECRET" in a.labels | b.labels:
+            reason = "key material"
+        elif not literal:
+            for e in (ea, eb):
+                name = next(iter(ir.names_in(e)), "")
+                if apis.secret_name(name) or apis.mac_name(name):
+                    reason = name
+        if reason:
+            self.report("timing-compare", ins.pos, f"{ins.name}() on {reason} stops at the first mismatch",
+                        a if a.trace else b, f"{ins.name}({show(ea)}, {show(eb)})")
+
+    def logging(self, ins: Call, e: Expr, v: Value, st: State) -> None:
+        if isinstance(e, (Str, Const)):
+            return
+        data = self.e.pointee(v, st)
+        name = next(iter(ir.names_in(e)), "")
+        if "SECRET" in data.labels or (self.e.apis.secret_name(name) and not data.const):
+            self.report("secret-logged", ins.pos, f"{show(e).lstrip('&')} is written to the debug output", data,
+                        f"printed by {ins.name}()")
+
+    def sending(self, ins: Call, data: Value, st: State) -> None:
+        if "CIPHER" in data.labels:
+            sites = [o.site for o in data.origin]
+            if not any(st.fact("!maced", s) for s in sites):
+                st.put(("!sent", ins.pos), Value(1, 1, origin=data.origin, labels=frozenset(["CIPHER"]), trace=(
+                    *data.trace, Step(ins.pos, f"sent by {ins.name}()"))))
+
+    def leaving(self, frame, ins, st: State) -> None:
+        local = frame.fn.name + "::"
+        for obj, cells in st.objs.items():
+            t = self.e.types.get(obj)
+            if not obj.startswith(local) or t is None or t.kind not in ("array", "struct") or "$" in obj \
+                    or obj in self.e.wiped_by_hand:
+                continue
+            name = obj[len(local):].split("#")[0]
+            pos = self.e.declared.get(obj)
+            if pos is None:
+                continue
+            for v in cells.values():
+                if "SECRET" in v.labels and not v.const:
+                    self.report("secret-not-wiped", pos, f"{name} still holds key material when {frame.fn.name}() returns",
+                                v, "", check="wipe")
+                    break
+                if "MEMSET" in v.labels and v.const:
+                    self.report("secret-not-wiped", pos, f"{name} is cleared with memset just before it goes out of scope, "
+                                "which the compiler may remove", v, "", cwe=14)
+                    break
+
+    # Lengths
+
+    def length(self, ins: Call, dst: Value | None, dst_expr: Expr | None, size: Value | None, size_expr: Expr | None,
+               st: State, src: Value | None = None, src_expr: Expr | None = None) -> None:
+        if size is None or not self.e.frame.final:
+            return
+        if dst is not None and dst.taint and dst.ptrs:
+            self._offset(ins, dst, dst_expr)
+        if not size.taint:
+            return
+        seen = st.get(("!wrapcheck",))
+        if seen is not None and size.taint <= seen.taint:
+            return
+        name = show(size_expr)
+        rooms = [self.e.room(p) for p in self.e.targets(dst)] if dst is not None else []
+        heap = [self.e.models.heap.get(p.loc) for p in self.e.targets(dst)] if dst is not None else []
+        if heap and all(h is not None and size.taint <= h for h in heap):
+            return
+        room = min(rooms) if rooms and None not in rooms else None
+        note = f"{ins.name}() uses {name} as its byte count"
+        if "UNDER" in size.labels:
+            self.report("length-overflow", ins.pos, f"{name} is the result of a subtraction that can go below zero", size,
+                        note, cwe=191, check="length", data=size.taint)
+            return
+        if "WRAP" in size.labels:
+            self.report("length-overflow", ins.pos, f"{name} is computed with arithmetic that can wrap", size, note,
+                        check="length", data=size.taint)
+            return
+        signed = size.lo is not None and size.lo < 0 or "SIGN" in size.labels
+        fits = size.hi is not None and room is not None and size.hi <= room
+        if signed and (size.capped or fits or "SIGN" in size.labels):
+            self.report("signed-length", ins.pos, f"{name} can be negative here and is converted to a large unsigned size",
+                        size, note, check="length", data=size.taint)
+            return
+        target = show(dst_expr).lstrip("&") if dst_expr is not None else ""
+        if dst is not None and not fits:
+            if room is not None:
+                if size.capped and size.hi is not None and size.hi >= OPAQUE:
+                    return
+                limit = "no upper bound" if not size.capped else f"allowed up to {size.hi}"
+                if not size.capped or (size.hi is not None and size.hi > room):
+                    if size.capped and size.hi is not None and size.hi >= (1 << 31) - 1:
+                        return  # bounded by something whose value is not known
+                    self.report("tainted-length", ins.pos, f"{name} has {limit} but {target} has room for {room} bytes",
+                                size, note, check="length", data=size.taint)
+                    return
+            elif not size.capped and (size.hi is None or size.hi >= 256):
+                self.report("tainted-length", ins.pos, f"{name} is never checked before {ins.name}() writes to {target}",
+                            size, note, check="length", data=size.taint)
+                return
+        if src is not None:
+            have = [self.e.room(p) for p in self.e.targets(src)]
+            if have and None not in have and size.hi is not None and size.hi > min(have):
+                if size.capped and size.hi >= (1 << 31) - 1:
+                    return
+                self.report("tainted-length", ins.pos, f"{name} can reach past the end of {show(src_expr).lstrip('&')}, "
+                            f"which is {min(have)} bytes, and copy out what follows", size, note, cwe=126,
+                            check="length", data=size.taint)
+
+    def _offset(self, ins, dst: Value, expr: Expr) -> None:
+        sizes = [self.e.whole(p) for p in self.e.targets(dst)]
+        if dst.capped and (dst.hi is None or None in sizes or dst.hi <= min(sizes, default=0)):
+            return
+        if None in sizes and (dst.capped or (dst.hi or 0) < 256):
+            return
+        rule = "length-overflow" if dst.labels & {"WRAP", "UNDER"} else "tainted-length"
+        self.report(rule, ins.pos, f"{show(expr)} points wherever the sender chooses", dst,
+                    f"{ins.name}() writes there", check="length", data=dst.taint)
+
+    def index(self, e: Deref, i: Value, st: State, write: bool) -> None:
+        pt = e.ptr.type
+        step = self.e.layout.size(pt.inner) if pt.is_pointer and pt.inner is not None else None
+        sizes = [self.e.whole(p) for p in self.e.targets(self.e.eval(e.ptr, st))]
+        if not sizes or step is None:
+            return
+        name = show(e.index)
+        if None in sizes:
+            if not write or i.capped or (i.hi is not None and i.hi < 256):
+                return
+            what = "with no bound"
+        else:
+            count = min(sizes) // step
+            if i.hi is not None and i.hi < count and (i.lo or 0) >= 0:
+                return
+            if i.capped and i.hi is not None and i.hi >= (1 << 31) - 2:
+                return
+            what = f"but the array has {count} elements"
+        signed_only = i.capped and i.lo is not None and i.lo < 0 and None not in sizes and i.hi < count
+        self.report("signed-length" if signed_only else "tainted-length", self.e.position,
+                    f"{name} indexes {show(e.ptr)} {what}", i, f"{show(e)} is {'written' if write else 'read'}",
+                    cwe=0 if signed_only else 787 if write else 125, check="length", data=i.taint)
+
+    def store(self, ins: Assign, v: Value, st: State) -> None:
+        dst = ins.dst
+        if isinstance(dst, Deref):
+            i = self.e.eval(dst.index, st) if dst.index is not None else None
+            if i is not None and i.taint:
+                self.index(dst, i, st, write=True)
+            elif i is None or i.exact is None:
+                self._bumped(ins, dst, i, st)
+        name = next(iter(ir.names_in(dst)), "")
+        if "WEAKRNG" in v.labels and self.e.apis.is_a("security_value", name) and not self.e.apis.is_a("not_secret", name):
+            self._weak_random(ins.pos, show(dst), v)
+        if v.taint and "PLAIN" in v.labels and _is_global(dst, self.e.frame.fn.name):
+            self.report("unauth-crypto", ins.pos, f"{show(dst)} is set from decrypted data that nothing has authenticated",
+                        v, "takes effect here", check="tamper", data=v.taint)
+
+    def _bumped(self, ins: Assign, dst: Deref, i: Value | None, st: State) -> None:
+        """`*p++ = byte` in a loop whose trip count came from outside."""
+        ptrs = self.e.targets(self.e.eval(dst.ptr, st))
+        if not ptrs or (i is None and all(p.off is not None for p in ptrs)) or (i is not None and i.capped):
+            return
+        mine = self.e.frame.fn.name
+        for (fn, _), trip in (st.objs.get("!trip") or {}).items():
+            if fn != mine or not trip.taint or trip.lo != 1:
+                continue
+            self.report("tainted-length", ins.pos, f"{trip.region} decides how many bytes are stored through "
+                        f"{show(dst.ptr)} and is never checked", trip, f"{show(dst)} is written", check="length",
+                        data=trip.taint)
+            return
+
+    def string_copy(self, ins: Call, dst: Value, src: Value) -> None:
+        if src.taint and dst.ptrs:
+            self.report("tainted-length", ins.pos, f"{ins.name}() copies outside data until it finds a zero byte", src,
+                        f"{ins.name}() has no length argument", check="length", data=src.taint)
+
+    def allocation(self, ins: Call, size: Value, expr: Expr) -> None:
+        if size.taint and size.labels & {"WRAP", "UNDER"}:
+            self.report("length-overflow", ins.pos, f"{show(expr)} can wrap, giving a buffer smaller than the data", size,
+                        f"allocated by {ins.name}()", check="length", data=size.taint)
+
+    # End of function, end of program
+
+    def function_done(self, frame, states: list[State]) -> None:
+        self._early_exit_compare(frame.fn, states)
+        reported = set()
+        for st in states:
+            for (pos, *_), cell in (st.objs.get("!sent") or {}).items():
+                sites = {o.site for o in cell.origin}
+                if cell.hi != 1 or pos in reported or frame.depth and frame.exit is not None:
+                    continue
+                if any(s.fact("!maced", x) for s in states for x in sites):
+                    continue
+                reported.add(pos)
+                self.report("unauth-crypto", pos, "ciphertext is sent without a MAC or tag", cell)
+
+    def _early_exit_compare(self, fn: ir.Function, states: list[State]) -> None:
+        """for (...) if (a[i] != b[i]) return 0; on a secret, written by hand."""
+        by_block = dict(zip([b for b in fn.order], states)) if len(states) == len(fn.order) else {}
+        for b in fn.blocks:
+            c = getattr(b.end, "cond", None)
+            if not (isinstance(c, Bin) and c.op in ("!=", "==") and b.id in by_block and _in_loop(fn, b.id)):
+                continue
+            sides = [_strip(c.a), _strip(c.b)]
+            if not all(isinstance(s, Deref) and not isinstance(s.index, Const) for s in sides):
+                continue
+            mismatch = b.end.then if c.op == "!=" else b.end.other
+            if _stays_in_loop(fn, mismatch):
+                continue
+            st = by_block[b.id]
+            values = [self.e.pointee(self.e.eval(s.ptr, st), st) for s in sides]
+            labels = values[0].labels | values[1].labels
+            names = [n for s in sides for n in ir.names_in(s.ptr)[:1]]
+            apis = self.e.apis
+            if labels & {"MAC", "SECRET"} or ("HASH" not in labels and any(
+                    apis.secret_name(n) or apis.mac_name(n) for n in names)):
+                self.report("timing-compare", b.end.pos, f"loop comparing {names[0] if names else 'a secret'} returns at "
+                            "the first mismatch", values[0] if values[0].trace else values[1], show(c))
+
+    def whole_program(self, findings: list[Finding]) -> list[Finding]:
+        e = self.e
+        ignored = []
+        for pos, (name, answer, ids) in e.checks.items():
+            if pos in e.consumed:
+                continue
+            if answer:
+                message = f"{name}() puts its verdict in {answer}, and nothing reads {answer} afterwards"
+            else:
+                message = f"the result of {name}() is not tested"
+            ignored.append(Finding("verify-ignored", pos, _enclosing(e, pos), message,
+                                   [Step(pos, f"{name}() result goes unused")], 252, {"check": "tamper"},
+                                   frozenset(o.site[-1] for o in ids)))
+        findings = findings + ignored + self._constants_never_used()
+        root_causes = [f for f in findings if f.rule in ("verify-ignored", "verify-after-use")]
+        best: dict[tuple, Finding] = {}
+        for f in findings:
+            if f.extra.get("flash") and f.pos in self.verified_later:
+                continue
+            if f.rule in ("unverified-image", "unauth-crypto") and f.data and any(f.data <= r.data for r in root_causes):
+                continue
+            key = (f.rule, f.pos.file, f.pos.line) if f.rule != "rollback" else (f.rule, f.pos.file, f.function)
+            old = best.get(key)
+            if old is None or len({s.pos.file for s in f.steps}) > len({s.pos.file for s in old.steps}):
+                best[key] = f
+        return sorted(best.values(), key=lambda f: (f.pos.file, f.pos.line, f.rule))
+
+    def _constants_never_used(self) -> list[Finding]:
+        """Key-looking tables whose use we cannot see: by name and by how random they look."""
+        out = []
+        for g in (g for gs in self.e.project.globals.values() for g in gs):
+            cells = self.e.boot_state.objs.get(g.obj)
+            if g.obj in self.key_sinks or not cells or not self.e.apis.secret_name(g.name):
+                continue
+            v = cells.get(())
+            if v is None or v.lit is None or len(v.lit) < 16 or entropy(v.lit) < 3.0:
+                continue
+            pos = v.trace[0].pos if v.trace else Pos(g.file, 1, 1)
+            out.append(Finding("hardcoded-key", pos, "", f"{g.name} holds {len(v.lit)} random-looking bytes and is named "
+                               "like a key", list(v.trace), 321))
+        return out
+
+
+def entropy(data: bytes) -> float:
+    """Shannon entropy in bits per byte."""
+    return -sum(n / len(data) * math.log2(n / len(data)) for n in Counter(data).values())
+
+
+def _strip(e: Expr) -> Expr:
+    while isinstance(e, Cast):
+        e = e.a
+    return e
+
+
+def _root(e: Expr) -> str | None:
+    from .engine import _root_object
+    return _root_object(e)
+
+
+def _is_global(e: Expr, fn: str) -> bool:
+    while isinstance(e, ir.Field) and not e.arrow:
+        e = e.base
+    return isinstance(e, ir.Var) and not e.obj.startswith(fn + "::")
+
+
+def _reach(fn: ir.Function, start: int) -> set[int]:
+    seen, todo = set(), [start]
+    while todo:
+        b = todo.pop()
+        if b not in seen:
+            seen.add(b)
+            todo += fn.blocks[b].successors()
+    return seen
+
+
+def _in_loop(fn: ir.Function, block: int) -> bool:
+    return any(block in _reach(fn, s) for s in fn.blocks[block].successors())
+
+
+def _stays_in_loop(fn: ir.Function, block: int) -> bool:
+    return bool(_reach(fn, block) & fn.loop_heads)
+
+
+def _enclosing(engine, pos: Pos) -> str:
+    inside = [f for f in engine.functions.values() if f.file == pos.file and f.line <= pos.line]
+    return max(inside, key=lambda f: f.line).name if inside else ""

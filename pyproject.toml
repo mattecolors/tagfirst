@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tagfirst"
+version = "0.1.0"
+description = "Static analysis for the crypto and length-handling mistakes that break embedded C firmware"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Matthew Gervescu", email = "mattecolors@users.noreply.github.com" }]
+dependencies = ["tree-sitter>=0.23", "tree-sitter-c>=0.23"]
+
+[project.optional-dependencies]
+test = ["pytest", "cryptography"]
+
+[project.scripts]
+tagfirst = "tagfirst.cli:main"
+
+[tool.setuptools.package-data]
+tagfirst = ["*.toml"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
