@@ -1030,7 +1030,7 @@ kind = "send"
 [[guess]]
 names = ["*uart*read*", "*uart*get*", "*uart*recv*", "*uart*receive*", "*uart*rx*", "*radio*recv*", "*radio*receive*", "*radio*read*", "*radio*rx*", "*usb*read*", "*usb*recv*", "*usb*receive*", "*lora*recv*", "*lora*receive*", "*can*receive*", "*can_recv*", "*i2c*receive*", "*i2c*recv*", "*serial*read*", "*serial*recv*", "receive_packet", "recv_packet", "read_packet", "receive_message", "recv_message", "read_bytes", "recv_bytes", "receive_bytes"]
 kind = "source"
-what = "a receive function"
+what = "outside"
 out = "*"
 
 [[guess]]
