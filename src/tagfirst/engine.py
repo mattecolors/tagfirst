@@ -783,13 +783,19 @@ class Engine:
             if now is None:
                 now = ABSENT_FACT if is_fact(where[0]) else UNKNOWN
             now = now.bare()
-            if any(old != now for _, old in pairs):
+            # The fact is still valid as long as nothing has overwritten the location
+            # since it was recorded. Provenance (taint, const, pointers) settles that;
+            # the range is what the fact refines, so it is compared loosely.
+            if any(_overwritten(old, now) for _, old in pairs):
                 continue
             value = pairs[0][0]
             for new, _ in pairs[1:]:
                 value = join_values(value, new)
             if len(pairs) < len(cases):
                 value = join_values(value, now)
+            # Keep the live value's provenance and only take the refined range.
+            if not is_fact(where[0]):
+                value = now.but(lo=value.lo, hi=value.hi, capped=value.capped or now.capped, cases=())
             if value != now:
                 st.put(where, value)
 
@@ -945,6 +951,8 @@ class Engine:
             (t := self.type_at(p.loc)) is not None and t.kind in ("array", "int") for p in v.ptrs)
         if data or v.region or v.taint or (v.exact is not None and v.exact >= 0x100):
             return self.models.boot(ins, v, st)
+        if v.ptrs and self.pointee(v, st).taint:
+            return self.models.boot(ins, v, st)  # calling into a buffer filled from outside
         guess = self.apis.guess(ins.name) if ins.name else None
         if guess is not None:
             return self.models.apply(guess, ins, args, st)
@@ -1101,6 +1109,15 @@ class Engine:
         return State({obj: {where(p): value(v) for p, v in cells.items()
                             if obj != "!clean" or p[0].site not in renewed}
                       for obj, cells in summary.exit.objs.items()})
+
+
+def _overwritten(old: Value, now: Value) -> bool:
+    """True if `now` is a different value than when `old` was recorded, not just a
+    narrower range of the same one."""
+    if is_fact := old is ABSENT_FACT:
+        return now != old
+    return (old.taint, old.const, old.region, old.ptrs, old.labels - {"VAGUE"}) != \
+           (now.taint, now.const, now.region, now.ptrs, now.labels - {"VAGUE"})
 
 
 def low_of(a: int | None, b: int) -> int:

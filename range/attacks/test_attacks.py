@@ -182,3 +182,39 @@ def _unlock(t, key):
     challenge = t.run(b"D" + b"\x00" * 32).stdout[:16]  # the firmware sends it before reading
     response = hmaclib.new(key, challenge, hashlib.sha256).digest()
     return t.run(b"D" + response).stdout[16:17]
+
+
+def test_unlock_challenge_is_predictable(build, workdir, keys):
+    """debug.c seeds nothing, so rand() gives every unit the same challenge sequence."""
+    def challenges(variant):
+        t = fw.Target(build[variant], workdir)
+        t.write_flash(fw.fresh_flash(keys))
+        first = t.run(b"D" + b"\x00" * 32).stdout[:16]
+        again = fw.Target(build[variant], workdir).run(b"D" + b"\x00" * 32).stdout[:16]
+        return first, again
+
+    a, b = challenges("vulnerable")
+    assert a == b and a != b"\x00" * 16  # two boots, identical challenge: replayable
+
+    c, d = challenges("fixed")
+    assert c != d  # the TRNG gives a fresh one each boot
+
+
+def test_mac_compare_leaks_timing(build, workdir, keys):
+    """debug.c compares the unlock MAC with memcmp, which stops at the first wrong byte."""
+    def cost(variant, response):
+        t = target(build, variant, workdir, keys)
+        cyc = workdir / "cyc.txt"
+        t.run(b"D" + response, {"SIM_CYCLES": str(cyc)})
+        return int(cyc.read_text())
+
+    # A response whose first byte is wrong is rejected sooner than one with more right bytes.
+    cheap = cost("vulnerable", b"\x00" * 32)
+    # Learn the real first byte by trying all 256 and taking the one that costs more.
+    costs = {b: cost("vulnerable", bytes([b]) + b"\x00" * 31) for b in range(256)}
+    best = max(costs, key=costs.get)
+    assert costs[best] > cheap  # the timing told us the first MAC byte
+
+    # The fixed build reads every byte regardless, so the cost does not depend on the guess.
+    spread = {cost("fixed", bytes([b]) + b"\x00" * 31) for b in (0, 50, best)}
+    assert len(spread) == 1

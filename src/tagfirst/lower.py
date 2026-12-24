@@ -344,6 +344,7 @@ class Lowerer:
                     len(init.text) + 1 if isinstance(init, Str) else None
                 t = CType("array", inner=t.inner, count=n_items)
             v = self.declare(name, t)
+            name_pos = self.pos(decl)
             if static:
                 # Keeps its value between calls, so it is a global with a private name.
                 obj = f"{self.file}::{self.fname}.{name}"
@@ -351,7 +352,7 @@ class Lowerer:
                 self.scopes[-1][name] = v
                 self.static_locals.setdefault(obj, (v, init, self.pos(n)))
                 continue
-            self.emit(Decl(v, self.pos(n)))
+            self.emit(Decl(v, name_pos))
             if init is not None:
                 self.emit(Assign(v, init, self.pos(n)))
 

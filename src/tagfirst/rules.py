@@ -349,7 +349,7 @@ class Rules:
             if pos is None:
                 continue
             for v in cells.values():
-                if "SECRET" in v.labels and not v.const:
+                if "SECRET" in v.labels and not v.const and not v.labels & {"UID", "TIME"}:
                     self.report("secret-not-wiped", pos, f"{name} still holds key material when {frame.fn.name}() returns",
                                 v, "", check="wipe")
                     break
