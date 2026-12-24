@@ -19,7 +19,6 @@ from .project import (FuncDef, Project, fold_binary, fold_unary, is_zero_conditi
 # range a 32-bit program can hold.
 OPAQUE = 1 << 40
 COMPARE = {"==", "!=", "<", ">", "<=", ">="}
-ASSERTS = {"assert", "configASSERT", "ASSERT", "static_assert"}
 MAX_MACRO_DEPTH = 8
 
 
@@ -44,8 +43,9 @@ def binary_type(op: str, a: CType, b: CType) -> CType:
 
 
 class Lowerer:
-    def __init__(self, project: Project, keep_macros=lambda name: False):
+    def __init__(self, project: Project, keep_macros=lambda name: False, asserts=frozenset()):
         self.project = project
+        self.asserts = asserts
         self.keep_macro = keep_macros  # function-like macros the API model knows by name
         self.snippets: dict[str, Node | None] = {}
         self.static_locals: dict[str, tuple] = {}
@@ -135,6 +135,15 @@ class Lowerer:
                 order.append(b)
         self.fn.order = order[::-1]
         self.fn.loop_heads = heads
+        seen_in: dict[str, set[int]] = {}
+        for b in self.blocks:
+            for e in ir.block_exprs(b):
+                for x in ir.walk(e):
+                    if isinstance(x, Var) and x.name.startswith("$"):
+                        seen_in.setdefault(x.obj, set()).add(b.id)
+        for obj, where in seen_in.items():
+            if len(where) == 1:
+                self.blocks[where.pop()].done_with.append(obj)
 
     def pos(self, node: Node) -> Pos:
         if self.pinned:
@@ -143,6 +152,9 @@ class Lowerer:
         return Pos(self.file, row + 1, col + 1)
 
     def declare(self, name: str, t: CType) -> Var:
+        old = self.scopes[-1].get(name)
+        if old is not None and old.type == t and old.obj.startswith(self.fname + "::"):
+            return old  # the same variable declared in both arms of an #if
         n = self.names.get(name, 0)
         self.names[name] = n + 1
         obj = f"{self.fname}::{name}" + (f"#{n + 1}" if n else "")
@@ -150,9 +162,11 @@ class Lowerer:
         self.scopes[-1][name] = v
         return v
 
-    def temp(self, t: CType = INT) -> Var:
+    def temp(self, n: Node, t: CType = INT) -> Var:
         self.temps += 1
-        return Var(f"{self.fname}::${self.temps}", f"${self.temps}", type=t)
+        source = " ".join(text(n).split())
+        return Var(f"{self.fname}::${self.temps}", f"${self.temps}",
+                   source if len(source) <= 48 else source[:45] + "...", type=t)
 
     # Statements
 
@@ -427,7 +441,7 @@ class Lowerer:
             self.effect(n.child_by_field_name("left"))
             return self.effect(n.child_by_field_name("right"))
         if n.type == "call_expression":
-            if self.macro_statement(n) or self.assertion(n):
+            if self.assertion(n) or self.macro_statement(n):
                 return
             self.call(n, discarded=True)
             return
@@ -438,7 +452,7 @@ class Lowerer:
         self.expr(n, unused=True)
 
     def assertion(self, n: Node) -> bool:
-        if text(n.child_by_field_name("function")) not in ASSERTS:
+        if text(n.child_by_field_name("function")) not in self.asserts:
             return False
         args = n.child_by_field_name("arguments").named_children
         if not args:
@@ -572,7 +586,7 @@ class Lowerer:
         init = self.initializer(n.child_by_field_name("value"), t)
         if t.kind == "array" and t.count is None and isinstance(init, Init):
             t = CType("array", inner=t.inner, count=len(init.items))
-        v = self.temp(t)
+        v = self.temp(n, t)
         self.emit(Assign(v, init, self.pos(n)))
         return v
 
@@ -634,7 +648,7 @@ class Lowerer:
     def materialize(self, n: Node) -> Expr:
         """A condition used as a value: 1 on one edge, 0 on the other."""
         yes, no, after = self.new_block(), self.new_block(), self.new_block()
-        t = self.temp()
+        t = self.temp(n)
         self.condition(n, yes, no)
         for block, value in ((yes, 1), (no, 0)):
             self.cur = block
@@ -652,7 +666,7 @@ class Lowerer:
         end_a = self.cur
         self.cur = no
         b = self.expr(n.child_by_field_name("alternative"))
-        t = self.temp(a.type if a.type.is_pointer else binary_type("+", a.type, b.type))
+        t = self.temp(n, a.type if a.type.is_pointer else binary_type("+", a.type, b.type))
         self.emit(Assign(t, b, self.pos(n)))
         self.goto(after)
         self.cur = end_a
@@ -680,7 +694,7 @@ class Lowerer:
         postfix = n.children[0].type not in ("++", "--")
         old = dst
         if postfix and not unused:
-            old = self.temp(dst.type)
+            old = self.temp(n, dst.type)
             self.emit(Assign(old, dst, self.pos(n)))
         self.assign(dst, self.binary(op, dst, Const(1, type=INT)), n)
         return old
@@ -738,7 +752,7 @@ class Lowerer:
             ret = self.project.base_type(d.node, d.file)
             if d.node.child_by_field_name("declarator").type == "pointer_declarator":
                 ret = CType("ptr", inner=ret)
-        dst = self.temp(ret)
+        dst = self.temp(n, ret)
         self.emit(Call(dst, name, target, args, self.pos(n), discarded))
         return dst
 

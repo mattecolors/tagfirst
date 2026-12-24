@@ -24,7 +24,9 @@ from .lower import COMPARE, OPAQUE, Lowerer
 from .project import Project, fold_binary
 
 MAX_DEPTH = 14
-MAX_CONTEXTS = 24  # distinct argument patterns kept per function
+# How many distinct argument patterns to analyse per function. Small functions get
+# more, because read helpers are small, called from everywhere, and must not be missed.
+MAX_CONTEXTS, MAX_CONTEXTS_SMALL, SMALL = 6, 40, 12
 WIDEN_AFTER = 3
 MAX_VISITS = 30
 NEGATED = {"<": ">=", ">=": "<", ">": "<=", "<=": ">", "==": "!=", "!=": "=="}
@@ -73,6 +75,7 @@ class Engine:
         self.consumed: set[Pos] = set()  # ...whose outcome something looked at
         self.region_names: dict[int, str] = {}
         self.declared: dict[str, Pos] = {}
+        self.bounded_fields: dict[tuple[str, str], Pos] = {}  # struct fields some branch limits
         self.wiped_by_hand: set[str] = set()  # objects cleared by a volatile store
         self.models = Models(self)
         self.rules = Rules(self)
@@ -84,7 +87,8 @@ class Engine:
     # Whole program
 
     def run(self) -> list:
-        lowerer = Lowerer(self.project, lambda n: n in self.apis.exact and not n.isupper())
+        lowerer = Lowerer(self.project, lambda n: n in self.apis.exact and not n.isupper(),
+                          self.apis.names["asserts"])
         for defs in self.project.functions.values():
             for d in defs:
                 self.functions[(d.name, d.file)] = lowerer.lower(d)
@@ -148,7 +152,7 @@ class Engine:
                 self.initialize((obj,), t, init, state, pos)
 
     def _note_uses(self, ins, prefix: str, used: set, writes: dict) -> None:
-        for e in _exprs(ins):
+        for e in ir.exprs(ins):
             used |= _globals_in(e, prefix)
         if isinstance(ins, Assign):
             obj = _root_object(ins.dst)
@@ -181,7 +185,7 @@ class Engine:
             if p.type.kind == "ptr":
                 target = (p.obj, "*")
                 v = Value(ptrs=frozenset([Ptr(target)]))
-                if not has_caller and self._is_packet(p):
+                if not has_caller and self._is_packet(p) and not self.apis.is_a("sends", fn.name):
                     pos = Pos(fn.file, fn.line, 1)
                     note = f"{fn.name}() is handed {p.name} from outside"
                     o = self.models.origin((f"{fn.file}:{fn.line}:{p.name}",), f"the {p.name} argument", pos)
@@ -210,6 +214,8 @@ class Engine:
             b = fn.order[heapq.heappop(queue)]
             queued.discard(b)
             for succ, out in self.transfer(fn.blocks[b], states[b].copy()):
+                for temp in fn.blocks[b].done_with:
+                    out.objs.pop(temp, None)
                 old = states.get(succ)
                 n = visits[succ] = visits.get(succ, 0) + 1
                 settle = n > WIDEN_AFTER and succ in fn.loop_heads
@@ -263,6 +269,7 @@ class Engine:
         if isinstance(end, Either):
             return [(b, st.copy()) for b in end.to]
         if isinstance(end, Branch):
+            self._position = end.pos
             v = self.eval(end.cond, st)
             self.consumed |= v.checks
             if frame.final:
@@ -503,6 +510,14 @@ class Engine:
         t = self.type_at(p.loc)
         if t is None or (p.loc[-1] == "*" and t.kind != "struct"):
             return None  # a bare pointer parameter says nothing about how much is behind it
+        if len(p.loc) > 1 and t.kind != "array" and p.loc[-1] != "*":
+            # memcpy(&pkt.header, ...) usually means "from header onwards".
+            owner = self.type_at(p.loc[:-1])
+            owner = owner.inner if owner is not None and owner.kind in ("array", "ptr") else owner
+            if owner is None or owner.kind != "struct":
+                return None
+            size, at = self.layout.size(owner), self.layout.offset(owner, p.loc[-1])
+            return None if size is None or at is None else size - at
         return self.layout.size(t)
 
     def room(self, p: Ptr) -> int | None:
@@ -736,8 +751,12 @@ class Engine:
         if op in ("<", "<=", "=="):
             if not other.taint or other.capped:
                 new = new.but(capped=True)
+                if hi == v.hi and (other.exact is None or other.exact >= OPAQUE):
+                    new = new.but(labels=new.labels | {"VAGUE"})  # limited, but we cannot tell to what
+                if v.taint and isinstance(e, Field):
+                    self.bounded_fields.setdefault(self.field_key(e), self._position)
                 if lo is not None and lo >= 0:
-                    new = new.but(labels=v.labels - {"UNDER", "WRAP", "SUB", "SIGN"})
+                    new = new.but(labels=new.labels - {"UNDER", "WRAP", "SUB", "SIGN"})
             elif not v.taint and v.exact is None:
                 # An index that runs up to an outside value is itself chosen from outside.
                 new = new.but(taint=other.taint, capped=False, origin=v.origin | other.origin, trace=other.trace,
@@ -752,6 +771,11 @@ class Engine:
                     new = new.but(lo=min(c.lo for c in keep), hi=max(c.hi for c in keep))
                 new = new.but(cases=tuple(keep) if len(keep) > 1 else ())
         st.put(loc, new)
+
+    @staticmethod
+    def field_key(e: Field) -> tuple[str, str]:
+        owner = e.base.type.inner if e.arrow and e.base.type.is_pointer else e.base.type
+        return owner.tag if owner is not None else "", e.name
 
     def apply_cases(self, cases: list[Case], st: State) -> None:
         merged: dict[Loc, list] = {}
@@ -806,10 +830,16 @@ class Engine:
             return
         v = self.eval(ins.src, st)
         if v.taint and not isinstance(ins.src, Var):
-            name = show(dst)
-            v = v.add_step(ins.pos, show(ins.src) if name.startswith("$") else f"{name} = {show(ins.src)}")
+            temp = isinstance(dst, Var) and dst.name.startswith("$")
+            v = v.add_step(ins.pos, show(ins.src) if temp else f"{show(dst)} = {show(ins.src)}")
         if dst.type.kind == "int":
             v = self.convert(v, dst.type)
+        local = isinstance(dst, Var) and dst.obj.startswith(self.frame.fn.name + "::")
+        if not local:
+            self.consumed |= v.checks
+        stepping = isinstance(ins.src, Bin) and ins.src.a == dst  # x += n, a running position
+        if "WRAP" in v.labels and (stepping or not local):
+            v = v.but(labels=v.labels - {"WRAP"})
         if self.frame.final:
             self.rules.store(ins, v, st)
         self.store(dst, v, st)
@@ -896,10 +926,15 @@ class Engine:
         d = self.project.function(ins.name, self.frame.fn.file)
         if d is None:
             guess = self.apis.guess(ins.name)
-            if guess is not None:
+            if guess is not None and not (guess.kind == "verify" and self._is_macro(ins.name)):
                 return self.models.apply(guess, ins, args, st)
             return self.unknown_call(ins, args, st)
         return self.invoke(self.functions[(d.name, d.file)], ins, args, st)
+
+    def _is_macro(self, name: str) -> bool:
+        """A macro we failed to expand may well test the result inside itself."""
+        m = self.project.macro(name, self.frame.fn.file)
+        return name.isupper() or (m is not None and m.params is not None)
 
     def _indirect(self, ins: Call, args: list[Value], st: State) -> State | None:
         v = self.eval(ins.target, st)
@@ -952,7 +987,10 @@ class Engine:
         key = frozenset((obj, frozenset(c.items())) for obj, c in entry.objs.items())
         summary = cache.get(key)
         if summary is None:
-            if len(cache) >= MAX_CONTEXTS:
+            if len(cache) >= (MAX_CONTEXTS_SMALL if len(fn.blocks) <= SMALL else MAX_CONTEXTS):
+                guess = self.apis.guess(fn.name)
+                if guess is not None:
+                    return self.models.apply(guess, ins, args, st)
                 return self.unknown_call(ins, args, st)
             summary = cache[key] = self.solve(fn, entry, frame.depth + 1)
         frame.kinds |= summary.kinds
@@ -963,18 +1001,21 @@ class Engine:
         self._position = ins.pos
         out = self._merge_exit(fn, ins, args, summary, st)
         guess = self.apis.guess(fn.name)
-        return self.models.fill_in(guess, summary, ins, args, out) if guess is not None else out
+        if guess is None or (guess.kind in ("verify", "compare") and fn.ret.kind == "void"):
+            return out
+        return self.models.fill_in(guess, summary, ins, args, out)
 
     def _entry_state(self, fn: Function, ins: Call, args: list[Value], st: State) -> State:
         """The part of the caller's state the callee can see. This is the memo key, so
         leaving out what it cannot touch is what makes calls share results."""
         entry = State()
-        todo = [obj for obj in st.objs if is_fact(obj) or obj[0] == "@"]
+        todo = [obj for obj in st.objs if (is_fact(obj) and obj not in ("!le", "!trip")) or obj[0] == "@"]
         todo += [obj for obj in fn.globals_used if obj in st.objs]
         for p, v in zip(fn.params, args):
             self.types[p.obj] = p.type
             if p.type.kind == "int":
                 v = self.convert(v, p.type)
+                v = v.but(labels=v.labels - {"WRAP"}) if "WRAP" in v.labels else v
             if v.taint:
                 v = v.add_step(ins.pos, f"passed to {fn.name}() as {p.name}")
             if v.origin and self.apis.is_a("version", p.name):
@@ -996,8 +1037,11 @@ class Engine:
         local = fn.name + "::"
         out = st.copy()
         for obj, cells in exit.objs.items():
-            if not obj.startswith(local):
+            if not obj.startswith(local) and obj not in ("!le", "!trip"):
                 out.objs[obj] = cells
+        if "!le" in out.objs:
+            same = {obj for obj, cells in out.objs.items() if st.objs.get(obj) is cells}
+            out.objs["!le"] = {p: v for p, v in out.objs["!le"].items() if p[0][0] in same and p[1][0] in same}
         # A check the callee made on a by-value argument is a check on the caller's variable.
         moved: dict[Loc, tuple[Loc, Value]] = {}
         for p, a, before in zip(fn.params, ins.args, args):
@@ -1040,7 +1084,7 @@ class Engine:
             return summary.exit
         names = {}
         for s in fresh:
-            names[s] = (pos, *s)[:6]
+            names[s] = (pos, *s)[:5]
             self.sites.setdefault(names[s], self.sites[s])
         renewed = set(names.values())  # an earlier check on an earlier read does not carry over
 
@@ -1115,16 +1159,6 @@ def decide(op: str, a: Value, b: Value) -> bool | None:
 
 def _globals_in(e: Expr, prefix: str) -> set[str]:
     return {x.obj for x in ir.walk(e) if isinstance(x, Var) and not x.obj.startswith(prefix)}
-
-
-def _exprs(ins) -> list:
-    if isinstance(ins, Assign):
-        return [ins.dst, ins.src]
-    if isinstance(ins, Call):
-        return [*ins.args, *([ins.target] if ins.target is not None else [])]
-    if isinstance(ins, Ret) and ins.value is not None:
-        return [ins.value]
-    return []
 
 
 def _root_object(e: Expr) -> str | None:

@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
-from .apis import Spec
+from .apis import Spec, words
 from .ctype import CType
 from .domain import (ABSENT_FACT, NONE, UNKNOWN, Case, Origin, Ptr, State, Step, Value,
                      join_values, number)
 from .ir import Call, Pos, show
 
 FAIL_NONZERO = (Case(-(1 << 31), -1), Case(1, (1 << 31) - 1))
+POSITIONS = ("out", "in", "ctx", "msg", "a", "b", "addr", "len", "result")
 # A guess from the name alone is dropped when the body turned out to contain one of these.
 SEEN_INSTEAD = {
     "source": {"source"},
@@ -77,6 +78,8 @@ class Models:
 
     def apply(self, spec: Spec, ins: Call, args: list[Value], st: State) -> State | None:
         e = self.engine
+        if any(isinstance(spec.get(k), int) and spec[k] >= len(args) for k in POSITIONS):
+            return e.unknown_call(ins, args, st)  # same name, different function
         e.frame.kinds.add(spec.kind)
         for v in args:
             if spec.kind not in ("log", "pass"):
@@ -187,6 +190,8 @@ class Models:
         e = self.engine
         self.engine.frame.kinds.add("flash_write")
         e.rules.flash_write(ins, region, data, st)
+        if region == "?":
+            return  # an address we cannot name must not mix with other unnamed ones
         if st.fact("!vercheck"):
             data = data.but(labels=data.labels | {"VERCHECKED"})
         cell = ("@" + region,)
@@ -221,13 +226,36 @@ class Models:
                 st.put((*p.loc, *path), cell.but(used=cell.used | {(ins.pos, who)}))
 
     def do_set_key(self, spec, ins, args, st):
-        self._nonce_and_key(spec, ins, args, st, encrypting=spec.key is None and spec.nonce is not None)
+        self._nonce_and_key(spec, ins, args, st, encrypting=False)
         if spec.key is not None and spec.ctx is not None:
             self.fill(args[spec.ctx], Value(labels=frozenset(["KEYED"])), st)
+        nonce = self.arg(args, spec.nonce)
+        if nonce is not None and nonce.ptrs and spec.ctx is not None:
+            # Whether this repeats a nonce depends on what the context does next.
+            for p in self.engine.targets(args[spec.ctx]):
+                st.put((*p.loc, "$iv"), Value(ptrs=nonce.ptrs, region=show(ins.args[spec.nonce]).lstrip("&")))
+                counter = self.arg(args, spec.counter)
+                if counter is not None and counter.exact is None:
+                    st.put((*p.loc, "$iv"), UNKNOWN)  # seeking within one keystream
         return self.ret(ins, UNKNOWN, st)
+
+    def _nonce_in_context(self, spec, ins, args, st) -> None:
+        """The first encryption after a set-IV call is the one that spends the nonce."""
+        e = self.engine
+        for p in e.targets(args[spec.ctx]) if spec.nonce is None and spec.ctx is not None else ():
+            loc = (*p.loc, "$iv")
+            iv = st.get(loc)
+            if iv is None or not iv.ptrs:
+                continue
+            for q in sorted(iv.ptrs, key=repr):
+                e.rules.nonce(ins, None, e.content(q, st), p.loc, True, name=iv.region or "")
+                for path, cell in st.tree(q.loc):
+                    st.put((*q.loc, *path), cell.but(used=cell.used | {(ins.pos, p.loc)}))
+            st.put(loc, UNKNOWN)
 
     def do_encrypt(self, spec, ins, args, st):
         self._nonce_and_key(spec, ins, args, st, encrypting=True)
+        self._nonce_in_context(spec, ins, args, st)
         self._output_length(spec, ins, args, st)
         ids = self.origin((ins.pos, "ciphertext"), "encryption", ins.pos)
         labels = NONE if spec.aead else frozenset(["CIPHER"])
@@ -252,10 +280,12 @@ class Models:
         return self.ret(ins, self.outcome(ins, ids, spec.ok, st, data), st)
 
     def do_stream(self, spec, ins, args, st):
+        """CTR encrypts and decrypts with the same call. Data that came from outside or
+        from storage is being decrypted; otherwise the names around the call decide."""
         data = self.engine.pointee(args[spec["in"]], st)
-        if data.origin or data.labels & {"FROMFLASH", "STORED"}:
-            return self.do_decrypt(spec, ins, args, st)
-        return self.do_encrypt(spec, ins, args, st)
+        decrypting = data.origin or data.labels & {"FROMFLASH", "STORED"} or any(
+            words(f.fn.name) & {"decrypt", "dec", "decipher", "unseal", "decode"} for f in self.engine.stack)
+        return (self.do_decrypt if decrypting else self.do_encrypt)(spec, ins, args, st)
 
     def _output_length(self, spec, ins, args, st) -> None:
         size = self.arg(args, spec.len)
@@ -476,7 +506,7 @@ class Models:
     def do_strcopy(self, spec, ins, args, st):
         e = self.engine
         src = e.pointee(args[spec["in"]], st)
-        e.rules.string_copy(ins, args[spec.out], src)
+        e.rules.string_copy(ins, args[spec.out], args[spec["in"]], src)
         self.move(ins, ins.args[spec.out], args[spec.out], args[spec["in"]], None, st)
         return self.ret(ins, args[spec.out], st)
 
@@ -484,7 +514,8 @@ class Models:
         src = self.engine.pointee(args[spec["in"]], st)
         room = [self.engine.whole(p) for p in self.engine.targets(args[spec["in"]])]
         hi = max(room) if room and None not in room else None
-        return self.ret(ins, Value(0, hi, taint=src.taint, origin=src.origin, trace=src.trace), st)
+        return self.ret(ins, Value(0, hi, capped=hi is not None, taint=src.taint, origin=src.origin,
+                                   trace=src.trace), st)
 
     def do_alloc(self, spec, ins, args, st):
         size = args[spec.len]

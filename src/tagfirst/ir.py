@@ -39,6 +39,7 @@ class Str(Expr):
 class Var(Expr):
     obj: str
     name: str
+    text: str = field(default="", compare=False)  # source text, for temporaries
 
 
 @dataclass(frozen=True)
@@ -150,6 +151,7 @@ class Block:
     id: int
     instrs: list = field(default_factory=list)
     end: object = None  # Jump, Branch, Switch, Either, or None for "leaves the function"
+    done_with: list[str] = field(default_factory=list)  # temporaries nothing later reads
 
     def successors(self) -> list[int]:
         e = self.end
@@ -202,6 +204,25 @@ def walk(e):
             yield from walk(item)
 
 
+def exprs(ins) -> list[Expr]:
+    if isinstance(ins, Assign):
+        return [ins.dst, ins.src]
+    if isinstance(ins, Call):
+        return [*ins.args, *(x for x in (ins.target, ins.dst) if x is not None)]
+    if isinstance(ins, Ret) and ins.value is not None:
+        return [ins.value]
+    return []
+
+
+def block_exprs(b: Block):
+    for ins in b.instrs:
+        yield from exprs(ins)
+    if isinstance(b.end, Branch):
+        yield b.end.cond
+    elif isinstance(b.end, Switch):
+        yield b.end.value
+
+
 def names_in(e) -> list[str]:
     """Identifiers a reader would see in e, outermost field first."""
     out = []
@@ -216,7 +237,9 @@ def show(e) -> str:
         return e.name or str(e.value)
     if isinstance(e, Str):
         return '"%s"' % (e.text[:24])
-    if isinstance(e, (Var, FuncRef)):
+    if isinstance(e, Var):
+        return e.text or e.name
+    if isinstance(e, FuncRef):
         return e.name
     if isinstance(e, Field):
         return f"{show(e.base)}{'->' if e.arrow else '.'}{e.name}"

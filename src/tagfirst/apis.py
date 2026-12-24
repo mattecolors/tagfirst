@@ -66,7 +66,7 @@ class Apis:
         for table, target in (("names", self.names), ("regions", self.regions), ("mmio", self.mmio)):
             for key, values in data.get(table, {}).items():
                 if table == "names":
-                    target.setdefault(key, set()).update(v.lower() for v in values)
+                    target.setdefault(key, set()).update(values if key == "asserts" else (v.lower() for v in values))
                 else:
                     target.setdefault(key, []).extend(values)
 
@@ -79,8 +79,12 @@ class Apis:
     def guess(self, name: str) -> Spec | None:
         if name not in self._guess_cache:
             low = name.lower()
+
+            def hit(patterns):
+                return any(fnmatch.fnmatchcase(low, g.lower()) for g in patterns)
+
             self._guess_cache[name] = next(
-                (s for s in self.guesses if any(fnmatch.fnmatchcase(low, g.lower()) for g in s["names"])), None)
+                (s for s in self.guesses if hit(s["names"]) and not hit(s.get("except", ()))), None)
         return self._guess_cache[name]
 
     def is_a(self, kind: str, name: str) -> bool:

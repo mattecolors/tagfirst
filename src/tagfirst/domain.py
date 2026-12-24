@@ -10,7 +10,7 @@ path. Testing the variable later brings those facts back. That is how
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 
 from .ir import Pos
 
@@ -100,10 +100,17 @@ class Value:
         return h
 
     def but(self, **changes) -> "Value":
-        return replace(self, **changes)
+        # dataclasses.replace spends most of its time re-running __init__, and this
+        # is the hottest call in the program.
+        v = object.__new__(Value)
+        d = v.__dict__
+        d.update(self.__dict__)
+        d.pop("_hash", None)
+        d.update(changes)
+        return v
 
     def bare(self) -> "Value":
-        return replace(self, cases=()) if self.cases else self
+        return self.but(cases=()) if self.cases else self
 
     def add_step(self, pos: Pos, note: str) -> "Value":
         if not (self.taint or self.origin or self.labels or self.const):
@@ -112,7 +119,7 @@ class Value:
             return self
         if len(self.trace) >= 12:
             return self
-        return replace(self, trace=self.trace + (Step(pos, note),))
+        return self.but(trace=self.trace + (Step(pos, note),))
 
     @property
     def exact(self) -> int | None:
@@ -252,7 +259,8 @@ def join_states(a: State | None, b: State | None, keep_cases: bool = True) -> St
                 cells[path] = va
             else:
                 cells[path] = join_values(va, vb)
-                differ.append((loc, va, vb))
+                if obj not in ("!le", "!trip"):
+                    differ.append((loc, va, vb))
         out[obj] = cells
     joined = State(out)
     if keep_cases and differ:

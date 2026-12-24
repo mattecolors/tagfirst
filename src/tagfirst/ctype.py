@@ -132,6 +132,24 @@ class Layout:
             return total
         return None
 
+    def offset(self, t: CType, name: str) -> int | None:
+        """Byte offset of a named field, or None if anything before it has no known size."""
+        s = self.structs.get(t.tag)
+        if s is None or s.union:
+            return 0 if s else None
+        at = 0
+        for fname, ft in s.fields:
+            if not s.packed:
+                a = self.align(ft)
+                at = (at + a - 1) // a * a
+            if fname == name:
+                return at
+            n = self.size(ft)
+            if n is None:
+                return None
+            at += n
+        return None
+
     def field(self, t: CType, name: str) -> CType:
         s = self.structs.get(t.tag) if t.kind == "struct" else None
         if s:

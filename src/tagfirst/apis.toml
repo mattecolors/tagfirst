@@ -20,10 +20,12 @@
 # Compared with the words of an identifier: rxNonce and rx_nonce both contain "nonce".
 secret = ["key", "keys", "secret", "secrets", "pin", "password", "passwd", "passphrase", "passcode", "token", "privkey", "psk", "aeskey"]
 mac = ["mac", "hmac", "cmac", "tag", "authtag"]
-not_secret = ["pub", "public", "pubkey", "id", "idx", "index", "len", "length", "size", "sz", "slot", "count", "num", "type", "handle", "addr", "address", "gpio", "port", "pad", "ok", "valid", "status", "state", "name", "press", "code", "bits", "offset", "info", "macro", "attr", "attributes", "hash", "ret", "rc", "err", "error", "result", "event", "scan", "cb", "ctx", "vendor", "product", "usage", "lookup", "map", "mux", "irq", "pressed", "test"]
+not_secret = ["pub", "public", "pubkey", "id", "idx", "index", "len", "length", "size", "sz", "slot", "count", "num", "type", "handle", "addr", "address", "gpio", "port", "pad", "ok", "valid", "status", "state", "name", "press", "code", "bits", "offset", "info", "macro", "attr", "attributes", "hash", "ret", "rc", "err", "error", "result", "event", "scan", "cb", "ctx", "vendor", "product", "usage", "digest", "lookup", "map", "mux", "irq", "pressed", "test"]
 low_entropy = ["pin", "password", "passwd", "passphrase", "passcode", "uid", "serial", "deviceid"]
 security_value = ["nonce", "iv", "key", "salt", "challenge", "token", "session", "seed"]
 version = ["version", "ver", "rollback", "revision", "fwver", "antirollback", "vers"]
+asserts = ["assert", "ASSERT", "configASSERT", "__ASSERT", "__ASSERT_NO_MSG", "static_assert", "FW_ASSERT", "MXC_ASSERT"]
+sends = ["send", "tx", "transmit", "encode", "build", "create", "make", "print", "format", "write", "reply", "respond"]
 packet = ["pkt", "packet", "msg", "message", "frame", "request", "req", "command", "rx", "rxbuf", "report"]
 
 [regions]
@@ -53,10 +55,17 @@ ctx = 0
 key = 1
 
 [[api]]
-names = ["wc_AesSetIV", "wc_Chacha_SetIV", "wc_AesGcmSetIV"]
+names = ["wc_AesSetIV", "wc_AesGcmSetIV"]
 kind = "set_key"
 ctx = 0
 nonce = 1
+
+[[api]]
+names = ["wc_Chacha_SetIV"]
+kind = "set_key"
+ctx = 0
+nonce = 1
+counter = 2
 
 [[api]]
 names = ["wc_AesCbcEncrypt"]
@@ -1012,7 +1021,7 @@ addr = 0
 
 # Fallbacks for functions tagfirst has never heard of. They apply when the body is
 # not in the tree, or is there but shows no effect of this kind (bare register code).
-# Matched without regard to case, first match wins.
+# Matched without regard to case; `except` patterns veto; first match wins.
 
 [[guess]]
 names = ["*uart*write*", "*uart*send*", "*uart*tx*", "*uart*put*", "*spi*write*", "*radio*send*", "*radio*tx*", "*usb*write*", "*usb*send*", "send_packet", "send_message", "send_response", "lora_send*", "*_transmit"]
@@ -1038,7 +1047,8 @@ names = ["*flash*write*", "*flash*program*", "*nvm*write*", "*eeprom*write*"]
 kind = "flash_write"
 
 [[guess]]
-names = ["*verify*", "*authenticate*", "*check_signature*", "*check_sig*", "*validate_sig*", "*check_mac*", "*check_hmac*"]
+names = ["*verify*sig*", "*sig*verify*", "*verify*image*", "*image*verify*", "*verify*firmware*", "*firmware*verify*", "*verify*hash*", "*verify*digest*", "*verify*mac*", "*mac*verify*", "*verify*tag*", "*verify*update*", "*verify*package*", "*rsa*verify*", "*ecdsa*verify*", "*ed25519*verify*", "*verify*cert*", "*check*signature*", "*check_sig*", "*validate_sig*", "*check_mac*", "*check_hmac*", "*authenticate*"]
+except = ["*fail*", "*set_*", "*init*", "*record*", "*print*", "*log*", "*status*", "*size*", "*update_ctx*", "*authenticated*"]
 kind = "verify"
 msg = "*"
 ok = "unknown"

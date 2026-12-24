@@ -87,6 +87,10 @@ class Finding:
     extra: dict = field(default_factory=dict)
     # Innermost read sites of the data involved, used to spot two reports of one bug.
     data: frozenset = NONE
+    severity: str = ""
+
+    def __post_init__(self) -> None:
+        self.severity = self.severity or RULES[self.rule].severity
 
     @property
     def info(self) -> Rule:
@@ -113,14 +117,19 @@ class Rules:
         frame.findings.append(Finding(rule, pos, frame.fn.name, message, steps, cwe or RULES[rule].cwe,
                                       extra, frozenset(o.site[-1] for o in data)))
 
+    @staticmethod
+    def _from_outside(v: Value) -> bool:
+        """Leaves out the marker that tracks our own ciphertext."""
+        return any(o.site[-1] != "ciphertext" for o in v.origin)
+
     def _where_from(self, v: Value) -> str:
         names = sorted({self.e.sites[o.site].what for o in v.taint or v.origin if o.site in self.e.sites})
         return names[0] if names else "outside"
 
     # Nonces and keys
 
-    def nonce(self, ins: Call, expr: Expr, v: Value, owner, encrypting: bool) -> None:
-        name = show(expr).lstrip("&")
+    def nonce(self, ins: Call, expr: Expr | None, v: Value, owner, encrypting: bool, name: str = "") -> None:
+        name = name or (show(expr).lstrip("&") if expr is not None else "the nonce set earlier")
         same_key = [p for p, k in v.used if k == owner or k is None or owner is None]
         if v.const:
             what = "all zero" if v.exact == 0 else "a compile-time constant"
@@ -207,10 +216,8 @@ class Rules:
                 self.report("unverified-image", ins.pos, f"{where} is programmed with data from "
                             f"{self._where_from(data)} that no check has passed", data, f"programmed into {where}",
                             check="tamper", data=data.taint, flash=True)
-        elif installs and data.origin:
+        elif installs and self._from_outside(data):
             self.version(ins, data, st, f"{where} is programmed")
-        if "CIPHER" in data.labels:
-            self.sending(ins, data, st)
 
     def boot(self, ins: Call, target: Value, st: State) -> None:
         if target.taint:
@@ -228,7 +235,7 @@ class Rules:
             else:
                 self.report("unverified-image", ins.pos, f"boots an image from {self._where_from(image)} on a path "
                             "where no check has passed", image, "control transfers here", check="tamper", data=image.taint)
-        elif image.origin and "VERCHECKED" not in image.labels:
+        elif self._from_outside(image) and "VERCHECKED" not in image.labels:
             self.version(ins, image, st, "the image is booted")
 
     def version(self, ins: Call, data: Value, st: State, what: str) -> None:
@@ -263,8 +270,10 @@ class Rules:
         if not isinstance(c, Bin) or c.op not in COMPARE:
             return
         for mine, other in ((c.a, c.b), (c.b, c.a)):
-            v = self.e.eval(mine, st)
-            if v.taint and "WRAP" in v.labels and not self.e.eval(other, st).taint and c.op not in ("==", "!="):
+            v, limit = self.e.eval(mine, st), self.e.eval(other, st)
+            if limit.taint or c.op in ("==", "!=") or (limit.exact is not None and limit.exact < 16):
+                continue
+            if v.taint and "WRAP" in v.labels:
                 self.report("length-overflow", end.pos, f"{show(mine)} can wrap past 2^32 and pass this check", v,
                             f"compared here: {show(c)}", check="length", data=v.taint)
 
@@ -295,9 +304,11 @@ class Rules:
             reason = "a computed MAC"
         elif "SECRET" in a.labels | b.labels:
             reason = "key material"
-        elif not literal:
+        elif not literal and not a.const and not b.const:
             for e in (ea, eb):
                 name = next(iter(ir.names_in(e)), "")
+                if _dictionary_key(e, name):
+                    continue
                 if apis.secret_name(name) or apis.mac_name(name):
                     reason = name
         if reason:
@@ -309,7 +320,8 @@ class Rules:
             return
         data = self.e.pointee(v, st)
         name = next(iter(ir.names_in(e)), "")
-        if "SECRET" in data.labels or (self.e.apis.secret_name(name) and not data.const):
+        named = self.e.apis.secret_name(name) and not data.const and not _dictionary_key(e, name)
+        if "SECRET" in data.labels or named:
             self.report("secret-logged", ins.pos, f"{show(e).lstrip('&')} is written to the debug output", data,
                         f"printed by {ins.name}()")
 
@@ -355,6 +367,10 @@ class Rules:
         if seen is not None and size.taint <= seen.taint:
             return
         name = show(size_expr)
+        bare = _strip(size_expr)
+        extra = {"check": "length", "data": size.taint}
+        if isinstance(bare, ir.Field):
+            extra["field"] = self.e.field_key(bare)
         rooms = [self.e.room(p) for p in self.e.targets(dst)] if dst is not None else []
         heap = [self.e.models.heap.get(p.loc) for p in self.e.targets(dst)] if dst is not None else []
         if heap and all(h is not None and size.taint <= h for h in heap):
@@ -363,42 +379,40 @@ class Rules:
         note = f"{ins.name}() uses {name} as its byte count"
         if "UNDER" in size.labels:
             self.report("length-overflow", ins.pos, f"{name} is the result of a subtraction that can go below zero", size,
-                        note, cwe=191, check="length", data=size.taint)
+                        note, cwe=191, **extra)
             return
         if "WRAP" in size.labels:
             self.report("length-overflow", ins.pos, f"{name} is computed with arithmetic that can wrap", size, note,
-                        check="length", data=size.taint)
+                        **extra)
             return
         signed = size.lo is not None and size.lo < 0 or "SIGN" in size.labels
         fits = size.hi is not None and room is not None and size.hi <= room
         if signed and (size.capped or fits or "SIGN" in size.labels):
             self.report("signed-length", ins.pos, f"{name} can be negative here and is converted to a large unsigned size",
-                        size, note, check="length", data=size.taint)
+                        size, note, **extra)
             return
         target = show(dst_expr).lstrip("&") if dst_expr is not None else ""
         if dst is not None and not fits:
             if room is not None:
-                if size.capped and size.hi is not None and size.hi >= OPAQUE:
+                if "VAGUE" in size.labels:
                     return
                 limit = "no upper bound" if not size.capped else f"allowed up to {size.hi}"
                 if not size.capped or (size.hi is not None and size.hi > room):
-                    if size.capped and size.hi is not None and size.hi >= (1 << 31) - 1:
-                        return  # bounded by something whose value is not known
                     self.report("tainted-length", ins.pos, f"{name} has {limit} but {target} has room for {room} bytes",
-                                size, note, check="length", data=size.taint)
+                                size, note, **extra)
                     return
             elif not size.capped and (size.hi is None or size.hi >= 256):
                 self.report("tainted-length", ins.pos, f"{name} is never checked before {ins.name}() writes to {target}",
-                            size, note, check="length", data=size.taint)
+                            size, note, **extra)
                 return
         if src is not None:
             have = [self.e.room(p) for p in self.e.targets(src)]
             if have and None not in have and size.hi is not None and size.hi > min(have):
-                if size.capped and size.hi >= (1 << 31) - 1:
+                if "VAGUE" in size.labels:
                     return
                 self.report("tainted-length", ins.pos, f"{name} can reach past the end of {show(src_expr).lstrip('&')}, "
                             f"which is {min(have)} bytes, and copy out what follows", size, note, cwe=126,
-                            check="length", data=size.taint)
+                            **extra)
 
     def _offset(self, ins, dst: Value, expr: Expr) -> None:
         sizes = [self.e.whole(p) for p in self.e.targets(dst)]
@@ -425,7 +439,7 @@ class Rules:
             count = min(sizes) // step
             if i.hi is not None and i.hi < count and (i.lo or 0) >= 0:
                 return
-            if i.capped and i.hi is not None and i.hi >= (1 << 31) - 2:
+            if "VAGUE" in i.labels:
                 return
             what = f"but the array has {count} elements"
         signed_only = i.capped and i.lo is not None and i.lo < 0 and None not in sizes and i.hi < count
@@ -462,7 +476,11 @@ class Rules:
                         data=trip.taint)
             return
 
-    def string_copy(self, ins: Call, dst: Value, src: Value) -> None:
+    def string_copy(self, ins: Call, dst: Value, src_ptr: Value, src: Value) -> None:
+        have = [self.e.whole(p) for p in self.e.targets(src_ptr)]
+        room = [self.e.room(p) for p in self.e.targets(dst)]
+        if have and room and None not in have and None not in room and max(have) <= min(room):
+            return
         if src.taint and dst.ptrs:
             self.report("tainted-length", ins.pos, f"{ins.name}() copies outside data until it finds a zero byte", src,
                         f"{ins.name}() has no length argument", check="length", data=src.taint)
@@ -525,6 +543,11 @@ class Rules:
                                    frozenset(o.site[-1] for o in ids)))
         findings = findings + ignored + self._constants_never_used()
         root_causes = [f for f in findings if f.rule in ("verify-ignored", "verify-after-use")]
+        for f in findings:
+            where = e.bounded_fields.get(f.extra.pop("field", None))
+            if where is not None and _enclosing(e, where) != f.function:
+                f.severity = "low"
+                f.message += f" (it is limited at {where.file.split('/')[-1]}:{where.line}, but not on every path to here)"
         best: dict[tuple, Finding] = {}
         for f in findings:
             if f.extra.get("flash") and f.pos in self.verified_later:
@@ -552,10 +575,15 @@ class Rules:
                                "like a key", list(v.trace), 321))
         return out
 
-
 def entropy(data: bytes) -> float:
     """Shannon entropy in bits per byte."""
     return -sum(n / len(data) * math.log2(n / len(data)) for n in Counter(data).values())
+
+def _dictionary_key(e: Expr, name: str) -> bool:
+    """`const char *key` looks something up; `const uint8_t *key` encrypts."""
+    t = e.type.inner if e.type.is_pointer else None
+    return name.lower() in ("key", "keys", "token", "tag") and t is not None and t.kind == "int" \
+        and t.bits == 8 and t.signed
 
 
 def _strip(e: Expr) -> Expr:
@@ -563,17 +591,14 @@ def _strip(e: Expr) -> Expr:
         e = e.a
     return e
 
-
 def _root(e: Expr) -> str | None:
     from .engine import _root_object
     return _root_object(e)
-
 
 def _is_global(e: Expr, fn: str) -> bool:
     while isinstance(e, ir.Field) and not e.arrow:
         e = e.base
     return isinstance(e, ir.Var) and not e.obj.startswith(fn + "::")
-
 
 def _reach(fn: ir.Function, start: int) -> set[int]:
     seen, todo = set(), [start]
@@ -584,14 +609,11 @@ def _reach(fn: ir.Function, start: int) -> set[int]:
             todo += fn.blocks[b].successors()
     return seen
 
-
 def _in_loop(fn: ir.Function, block: int) -> bool:
     return any(block in _reach(fn, s) for s in fn.blocks[block].successors())
 
-
 def _stays_in_loop(fn: ir.Function, block: int) -> bool:
     return bool(_reach(fn, block) & fn.loop_heads)
-
 
 def _enclosing(engine, pos: Pos) -> str:
     inside = [f for f in engine.functions.values() if f.file == pos.file and f.line <= pos.line]
