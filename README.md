@@ -2,6 +2,8 @@
 
 A static analyzer for the crypto and length-handling mistakes that break embedded C firmware, especially secure bootloaders. It parses with tree-sitter, runs taint and range analysis across function calls, and shows the path from an untrusted input to the faulty line.
 
+![Part of an HTML report: numbered markers join the line that reads external flash to the line that writes it](docs/report.png)
+
 Here is a real finding on a practice bootloader included in this repository:
 
 ```
@@ -24,7 +26,7 @@ The header is read in one function, checked in another, and the length is used i
 ## Install and run
 
 ```
-git clone <this repo> && cd tagfirst
+git clone https://github.com/mattecolors/tagfirst && cd tagfirst
 python -m venv .venv && . .venv/bin/activate
 pip install -e .
 tagfirst path/to/firmware/src
@@ -63,7 +65,7 @@ The three misses in the fresh set: a `static const` nonce with no initializer, w
 
 On the practice bootloader, all 17 planted bugs are found with no false positive, and the fixed variant comes back clean (`eval/score.py --range`). Fourteen of the seventeen have a test that builds the target and sets the bug off on the host (`pytest range/attacks`): a tampered image boots on the weak bootloader and is refused by the fixed one, AddressSanitizer catches the overflows, two telemetry messages from separate boots reuse a keystream. The MAC comparison leak is shown in the simulator's cycle count, not on real hardware. The bootloader and its bugs were written alongside the analyzer, so finding all 17 is a regression test and not evidence about other people's code.
 
-On real public code it was run over MCUboot, wolfBoot, the Crazyflie drone firmware, and the Trezor firmware, treated as untrusted data and never built. Speed is around 1,200 to 3,700 lines per second on one core. All 48 findings from public eCTF designs were read and judged one at a time by a language model; nobody else has checked those verdicts. Of the 22 in a design's own firmware, 10 point at something worth changing, 2 are true but harmless, and 10 are wrong. Counting vendored libraries and test code it is 10, 17 and 21. The wrong ones are mostly `secret-not-wiped` on buffers that do not hold secrets and `verify-ignored` on wrapper macros the parser could not see through. Full counts in `eval/triage.py`.
+On real public code it was run over MCUboot, wolfBoot, the Crazyflie drone firmware, and the Trezor firmware, treated as untrusted data and never built. Speed is around 1,200 to 3,700 lines per second on one core. All 48 findings from public eCTF designs were read and judged one at a time by a language model; no person has checked those verdicts. Of the 22 in a design's own firmware, 10 point at something worth changing, 2 are true but harmless, and 10 are wrong. Counting vendored libraries and test code it is 10, 17 and 21. The wrong ones are mostly `secret-not-wiped` on buffers that do not hold secrets and `verify-ignored` on wrapper macros the parser could not see through. Full counts in `eval/triage.py`.
 
 Compared with cppcheck and semgrep on the same corpus (`eval/compare.py`): cppcheck's default checks and semgrep's registry C rules find none of these bugs, because they are about data flow and crypto usage rather than local patterns. The [0xdea](https://github.com/0xdea/semgrep-rules) semgrep rules for C flag 34 of the 106 buggy functions and 24 of the 79 correct ones. That count is generous to every tool: any remark inside a buggy function is a hit. cppcheck is better than tagfirst at the things it is built for, such as uninitialized reads and array bounds with constant indices, which tagfirst does not check.
 
