@@ -31,19 +31,23 @@ security_value = ["nonce", "iv", "key", "salt", "challenge", "chal", "chall", "t
 version = ["version", "ver", "rollback", "revision", "fwver", "antirollback", "vers"]
 asserts = ["assert", "ASSERT", "configASSERT", "__ASSERT", "__ASSERT_NO_MSG", "static_assert", "FW_ASSERT", "MXC_ASSERT"]
 sends = ["send", "tx", "transmit", "encode", "build", "create", "make", "print", "format", "write", "reply", "respond"]
-payload = ["buf", "buffer", "data", "payload", "p", "pdata", "in", "bytes", "body", "blob", "value"]
+payload = ["buf", "buffer", "data", "payload", "p", "pdata", "in", "bytes", "body", "blob", "value", "line", "text"]
 receives = ["on", "handle", "handler", "recv", "receive", "received", "rx", "parse", "process", "callback", "cb", "isr"]
-packet = ["pkt", "packet", "msg", "message", "frame", "request", "req", "command", "rx", "rxbuf", "report"]
+nonce_like = ["nonce", "iv"]
+packet = ["frm", "pdu", "adu", "apdu", "urc", "telegram", "datagram", "pkt", "packet", "msg", "message", "frame", "request", "req", "command", "rx", "rxbuf", "report"]
 
 [regions]
 # Matched against the macro or variable a flash address was written with.
 staging = ["*STAG*", "*SECONDARY*", "*DOWNLOAD*", "*TEMP*", "*SCRATCH*", "*CANDIDATE*", "*PENDING*"]
 external = ["*EXT*", "*QSPI*", "*XSPI*", "*SDCARD*", "*SPIFLASH*", "*SPI_FLASH*"]
 boot = ["*APP*", "*FW*", "*FIRMWARE*", "*IMAGE*", "*BOOT*", "*SLOT*", "*EXEC*", "*PRIMARY*", "*KERNEL*", "*PROGRAM*", "*PLUGIN*", "*CODE*", "*OVERLAY*"]
+identity = ["*FICR*", "*DEVICEID*", "*DEVID*", "*UID*", "*SERIALNO*"]
 
 [mmio]
 # Reads of these registers return bytes from outside the chip.
 base = ["*UART*", "*USART*", "*SPI*", "*I2C*", "*CAN*", "*RADIO*", "*USB*", "*UCA?*"]
+clock_base = ["*TIM*", "*TMR*", "SYSTICK", "DWT", "*RTC*", "*RTT*", "*TICK*"]
+clock_field = ["CNR", "CNT", "VAL", "CVR", "TCNT", "COUNTER", "COUNT", "CYCCNT", "TAR", "TBR", "TR", "SSR"]
 field = ["DR", "RDR", "RXD", "RXDATA", "FIFO", "RXDR", "DATA", "RXBUF", "D"]
 
 # Old or misused algorithms. `weak` is the reason shown to the user.
@@ -333,6 +337,7 @@ names = ["ConstantCompare", "mbedtls_ct_memcmp", "_compare", "CRYPTO_memcmp", "s
 kind = "compare"
 a = 0
 b = 1
+len = 2
 ct = true
 
 # mbedTLS and PSA
@@ -362,6 +367,7 @@ updates_nonce = true
 [[api]]
 names = ["mbedtls_aes_crypt_cbc"]
 kind = "stream"
+encrypts = 1
 ctx = 0
 len = 2
 nonce = 3
@@ -660,6 +666,7 @@ ctx = 6
 names = ["tc_ccm_decryption_verification"]
 kind = "decrypt"
 aead = true
+tag_inside = true
 out = 0
 aad = 2
 in = 4
@@ -974,7 +981,7 @@ out = 2
 len = 3
 
 [[api]]
-names = ["esp_partition_write", "esp_ota_write"]
+names = ["esp_partition_write"]
 kind = "flash_write"
 addr = 0
 in = 2
@@ -1794,19 +1801,151 @@ names = ["esp_log_write"]
 kind = "log"
 format = 2
 
+# FatFs, where the card can be swapped or answer differently
+
+[[api]]
+names = ["f_read"]
+kind = "flash_read"
+external = true
+addr = 0
+out = 1
+len = 2
+
+# Images that wait in another slot
+[[api]]
+names = ["esp_ota_set_boot_partition", "boot_request_upgrade", "boot_request_upgrade_multi", "boot_set_pending", "boot_set_next", "img_mgmt_state_set_pending"]
+kind = "activate"
+
+
+[[api]]
+names = ["esp_ota_write"]
+kind = "stage"
+in = 1
+
+# More of the same families
+[[api]]
+names = ["crypto_x25519_public_key"]
+kind = "set_key"
+key = 1
+
+[[api]]
+names = ["crypto_scalarmult_base"]
+kind = "set_key"
+key = 1
+
+[[api]]
+names = ["sodium_bin2hex"]
+kind = "hex"
+out = 0
+in = 2
+
+[[api]]
+names = ["br_hkdf_init"]
+kind = "hash_update"
+ctx = 0
+in = 2
+len = 3
+
+[[api]]
+names = ["br_hkdf_inject"]
+kind = "hash_update"
+ctx = 0
+in = 1
+len = 2
+
+[[api]]
+names = ["br_hkdf_produce"]
+kind = "hash_final"
+ctx = 0
+out = 3
+
+[[api]]
+names = ["crypto_blake2b_init"]
+kind = "set_key"
+
+[[api]]
+names = ["crypto_blake2b_update"]
+kind = "hash_update"
+ctx = 0
+in = 1
+len = 2
+
+[[api]]
+names = ["crypto_blake2b_final"]
+kind = "hash_final"
+ctx = 0
+out = 1
+
+[[api]]
+names = ["CSEC_DRV_GenerateRND"]
+kind = "rng"
+out = 0
+can_fail = true
+
+[[api]]
+names = ["CSEC_DRV_VerifyMAC"]
+kind = "verify"
+msg = 1
+result = 5
+result_ok = 1
+
+[[api]]
+names = ["atcab_random"]
+kind = "rng"
+out = 0
+can_fail = true
+
+[[api]]
+names = ["HAL_CRYP_Decrypt"]
+kind = "decrypt"
+in = 1
+len = 2
+out = 3
+
+[[api]]
+names = ["flash_range_program"]
+kind = "flash_write"
+addr = 0
+in = 1
+len = 2
 
 [[guess]]
-names = ["*uart*write*", "*uart*send*", "*uart*tx*", "*uart*put*", "*spi*write*", "*radio*send*", "*radio*tx*", "*usb*write*", "*usb*send*", "send_packet", "send_message", "send_response", "lora_send*", "*_transmit", "net_send*", "sock_send*", "*ble*send*", "*can*send*", "*link*send*", "radio_put*"]
+names = ["*swap_and_reset*", "*toggle_and_reset*", "*bank*swap*", "*swap*bank*", "*activate*image*", "*set_boot_part*", "*boot_record_select*", "*select_boot_slot*"]
+kind = "activate"
+
+[[guess]]
+names = ["*_cmac", "*_hmac", "*cmac_compute*", "*hmac_compute*", "*compute_cmac*", "*compute_hmac*", "*compute_mac*"]
+kind = "mac"
+in = "*"
+out = "*"
+
+[[guess]]
+names = ["*bank*program*", "*bank*write*", "*slot*program*", "*slot*write*"]
+kind = "stage"
+in = "*"
+
+[[guess]]
+names = ["*nv_read*", "*nv_load*", "*nvram*read*", "*nvram*load*", "*counter_read*", "*settings*load*"]
+kind = "stored"
+out = "*"
+
+[[guess]]
+names = ["*_printf", "*dbg_put*", "*debug_put*"]
+kind = "log"
+format = 0
+
+[[guess]]
+names = ["*uart*write*", "*uart*send*", "*uart*tx*", "*uart*put*", "*spi*write*", "*radio*send*", "*radio*tx*", "*usb*write*", "*usb*send*", "send_packet", "send_message", "send_response", "lora_send*", "*_transmit", "net_send*", "*sock*send*", "*ble*send*", "*can*send*", "*link*send*", "radio_put*"]
 kind = "send"
 
 [[guess]]
-names = ["*uart*read*", "*uart*get*", "*uart*recv*", "*uart*receive*", "*uart*rx*", "*radio*recv*", "*radio*receive*", "*radio*read*", "*radio*rx*", "*usb*read*", "*usb*recv*", "*usb*receive*", "*lora*recv*", "*lora*receive*", "*can*receive*", "*can_recv*", "*i2c*receive*", "*i2c*recv*", "*serial*read*", "*serial*recv*", "receive_packet", "recv_packet", "read_packet", "receive_message", "recv_message", "read_bytes", "recv_bytes", "receive_bytes", "*readline*", "*read_line*", "*getline*", "*get_line*", "*console*read*", "*net_recv*", "*sock*recv*", "*ble*recv*", "*modem*read*"]
+names = ["*uart*read*", "*uart*get*", "*uart*recv*", "*uart*receive*", "*uart*rx*", "*radio*recv*", "*radio*receive*", "*radio*read*", "*radio*rx*", "*usb*read*", "*usb*recv*", "*usb*receive*", "*lora*recv*", "*lora*receive*", "*can*receive*", "*can_recv*", "*i2c*receive*", "*i2c*recv*", "*serial*read*", "*uart*getc*", "*serial*recv*", "receive_packet", "recv_packet", "read_packet", "receive_message", "recv_message", "read_bytes", "recv_bytes", "receive_bytes", "*readline*", "*read_line*", "*getline*", "*get_line*", "*console*read*", "*net_recv*", "*sock*recv*", "*ble*recv*", "*modem*read*"]
 kind = "source"
 what = "outside"
 out = "*"
 
 [[guess]]
-names = ["*ext*flash*read*", "*qspi*read*", "*spi*flash*read*", "*sdcard*read*", "*nor_read*", "*norflash*read*", "*w25q*read*", "*mx25*read*", "*at45*read*"]
+names = ["*sflash*read*", "*spinor*read*", "*sd_read*", "*sdcard*read*", "f_read", "*ext*flash*read*", "*qspi*read*", "*spi*flash*read*", "*sdcard*read*", "*nor_read*", "*norflash*read*", "*w25q*read*", "*mx25*read*", "*at45*read*"]
 kind = "flash_read"
 external = true
 
@@ -1815,7 +1954,7 @@ names = ["*flash*read*", "*nvm*read*", "*eeprom*read*"]
 kind = "flash_read"
 
 [[guess]]
-names = ["*flash*write*", "*flash*program*", "*nvm*write*", "*eeprom*write*"]
+names = ["*flash*write*", "*flash*program*", "*nvm*write*", "*eeprom*write*", "*nvm_write_row*", "*nvm*program*"]
 kind = "flash_write"
 
 [[guess]]

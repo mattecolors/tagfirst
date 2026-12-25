@@ -293,7 +293,7 @@ def join_states(a: State | None, b: State | None, keep_cases: bool = True) -> St
             else:
                 cells[path] = join_values(va, vb)
                 moved = True
-                if obj not in ("!le", "!trip", "!sum"):
+                if obj not in ("!le", "!trip", "!sum", "!elem"):
                     differ.append(((obj, *path), va, vb))
         if moved:  # otherwise keep the old dict, so the next join sees at a glance that nothing changed
             out[obj] = cells

@@ -124,8 +124,11 @@ class Models:
         return found
 
     @staticmethod
-    def last_int(ins: Call, skip=()) -> int | None:
+    def count_of(ins: Call, skip=(), after: int | None = None) -> int | None:
+        """The number that says how many bytes: the one next to the buffer, else the last one."""
         ints = [i for i, a in enumerate(ins.args) if a.type.kind == "int" and i not in skip]
+        if after is not None and after + 1 in ints:
+            return after + 1
         return ints[-1] if ints else None
 
     # Sources and flash
@@ -133,7 +136,7 @@ class Models:
     def do_source(self, spec, ins, args, st):
         e = self.engine
         outs = [spec.out] if isinstance(spec.out, int) else self.pointers(ins) if spec.out == "*" else []
-        length = spec.len if spec.len is not None else self.last_int(ins) if outs and spec.out == "*" else None
+        length = spec.len if spec.len is not None else self.count_of(ins, after=outs[0]) if outs and spec.out == "*" else None
         what = f"{spec.what or 'outside'} by {ins.name}()"
         for i in outs:
             if i < len(args):
@@ -156,7 +159,7 @@ class Models:
                 addr = next((i for i, a in enumerate(ins.args) if a.type.kind == "int"), 0)
             ptrs = [i for i in self.pointers(ins, writable=data == "out") if i != addr]
             buf = ptrs[-1] if ptrs else None
-            size = self.last_int(ins, skip=(addr,))
+            size = self.count_of(ins, skip=(addr,), after=buf)
         return addr, buf, size
 
     def _region(self, spec, args, addr) -> str:
@@ -192,6 +195,24 @@ class Models:
         src = self.arg(args, buf)
         data = self.engine.pointee(src, st) if src is not None else UNKNOWN
         self.program(ins, self._region(spec, args, addr), data, st, self.arg(ins.args, addr))
+        return self.ret(ins, UNKNOWN, st)
+
+    def do_stage(self, spec, ins, args, st):
+        if spec["in"] == "*":
+            ptrs = self.pointers(ins, writable=False)
+            if not ptrs:
+                return self.engine.unknown_call(ins, args, st)
+            spec = Spec({**spec, "in": ptrs[-1]})
+        """Written to the slot that does not run yet. It counts once something makes it run."""
+        data = self.engine.pointee(args[spec["in"]], st)
+        self.engine.rules.staged(ins, data, st)
+        old = st.get(("!staged",))
+        st.put(("!staged",), data.but(lo=1, hi=1, cases=(), const=False) if old is None else
+               join_values(old, data).but(lo=1, hi=1, cases=()))
+        return self.ret(ins, UNKNOWN, st)
+
+    def do_activate(self, spec, ins, args, st):
+        self.engine.rules.activate(ins, st)
         return self.ret(ins, UNKNOWN, st)
 
     def program(self, ins, region: str, data: Value, st: State, addr=None) -> None:
@@ -281,7 +302,11 @@ class Models:
     def do_decrypt(self, spec, ins, args, st):
         e = self.engine
         e.rules.saw("decryption", ins.pos, f"{ins.name}()")
+        # A plain counter mode often starts at zero under a key that is used once.
+        at = self.arg(args, spec.nonce)
+        e.rules.maybe_once = not spec.aead and at is not None and e.pointee(at, st).exact == 0
         self._nonce_and_key(spec, ins, args, st, encrypting=False)
+        e.rules.maybe_once = False
         self._output_length(spec, ins, args, st)
         data = e.pointee(args[spec["in"]], st)
         out = Value(taint=data.taint, origin=data.origin, hashed=NONE, labels=frozenset(["PLAIN"]),
@@ -314,6 +339,11 @@ class Models:
         then by the data: what came from outside or from storage is being decrypted."""
         data = self.engine.pointee(args[spec["in"]], st)
         which = self.arg(args, spec.encrypts)
+        named = ir.names_in(ins.args[spec.encrypts])[:1] if which is not None else []
+        if named and "DECRYPT" in named[0].upper():
+            return self.do_decrypt(spec, ins, args, st)
+        if named and "ENCRYPT" in named[0].upper():
+            return self.do_encrypt(spec, ins, args, st)
         if which is not None and which.exact is not None:
             return (self.do_encrypt if which.exact else self.do_decrypt)(spec, ins, args, st)
         around = self._around()
@@ -327,6 +357,8 @@ class Models:
 
     def _output_length(self, spec, ins, args, st) -> None:
         size = self.arg(args, spec.len)
+        if size is not None and spec.tag_inside and size.hi is not None:
+            size = size.but(hi=max(size.hi - 16, 0), cases=())  # what comes out is shorter by the tag
         if size is not None:
             self.engine.rules.length(ins, args[spec.out], ins.args[spec.out], size, ins.args[spec.len], st)
 
@@ -338,9 +370,11 @@ class Models:
 
     @staticmethod
     def _absorb(v: Value, guessable: bool = False) -> Value:
+        guessable = guessable and not v.const
         weak = guessable or v.const or v.labels & {"UID", "TIME", "PIN", "WEAKRNG"} or (v.taint and "SECRET" not in v.labels)
         return Value(hashed=v.taint | v.hashed, origin=v.origin, trace=v.trace,
-                     labels=(v.labels & {"FROMFLASH", "UID", "PIN", "MACCTX"}) | {"WEAKIN" if weak else "STRONGIN"})
+                     labels=(v.labels & {"FROMFLASH", "UID", "PIN", "MACCTX"}) | {"WEAKIN" if weak else "STRONGIN"}
+                     | ({"PIN"} if guessable else NONE) | ({"SECRETIN"} if "SECRET" in v.labels or "RNG" in v.labels else NONE))
 
     def do_hash(self, spec, ins, args, st):
         data = self._absorb(self.engine.pointee(args[spec["in"]], st), self._guessable(ins, spec))
@@ -374,12 +408,20 @@ class Models:
             labels |= {"MAC"}
         else:
             labels |= {"HASH"}
-            if "WEAKIN" in data.labels and "STRONGIN" not in data.labels:
+            # A salt makes each device's table different. It does not make a PIN longer.
+            if "WEAKIN" in data.labels and "STRONGIN" not in data.labels \
+                    or "PIN" in data.labels and "SECRETIN" not in data.labels:
                 labels |= {"WEAKKDF"}
         return Value(hashed=data.hashed, labels=labels, trace=(*data.trace, Step(ins.pos, f"{ins.name}() output")))
 
     def do_mac(self, spec, ins, args, st):
         e = self.engine
+        if spec.out == "*":
+            outs = self.pointers(ins)
+            ins_ = [i for i, a in enumerate(ins.args) if a.type.is_pointer and i not in outs]
+            if not outs or not ins_:
+                return e.unknown_call(ins, args, st)
+            spec = Spec({**spec, "out": outs[-1], "in": ins_[-1]})
         self._nonce_and_key(spec, ins, args, st, encrypting=False)
         raw = e.pointee(args[spec["in"]], st)
         data = self._absorb(raw)
@@ -436,6 +478,8 @@ class Models:
             v = e.pointee(args[i], st) if i < len(args) and (args[i].ptrs or args[i].region) else UNKNOWN
             data = join_values(data, v) if data is not UNKNOWN else v
         ids = data.taint | data.hashed
+        if "WEAKHASH" in data.labels:
+            e.rules.weak(ins, "checks a hash with known collisions")
         if spec.result is None:
             return self.ret(ins, self.outcome(ins, ids, spec.ok, st, data), st)
         answer = show(ins.args[spec.result]).lstrip("&")
@@ -585,6 +629,7 @@ class Models:
         if not self._same_scalar(to, frm) and not (v.const and v.exact is not None):
             v = v.but(lo=None, hi=None)
         name = show(dst_expr).lstrip("&")
+        e.rules.copied(ins, dst_expr, v)
         self.fill(dst, v.but(cases=(), region=None).add_step(ins.pos, f"copied into {name}"), st, size)
 
     def _same_scalar(self, to: list[Ptr], frm: list[Ptr]) -> bool:
@@ -597,6 +642,14 @@ class Models:
         src = e.pointee(args[spec["in"]], st)
         e.rules.string_copy(ins, args[spec.out], args[spec["in"]], src, st)
         self.move(ins, ins.args[spec.out], args[spec.out], args[spec["in"]], None, st)
+        return self.ret(ins, args[spec.out], st)
+
+    def do_hex(self, spec, ins, args, st):
+        src = ins.args[spec["in"]]
+        v = self.engine.pointee(args[spec["in"]], st)
+        if self.engine.apis.secret_name(next(iter(ir.names_in(src)), "")):
+            v = v.but(labels=v.labels | {"SECRET"})
+        self.fill(args[spec.out], v.but(cases=(), region=None).add_step(ins.pos, f"{show(src).lstrip('&')} written out as text"), st)
         return self.ret(ins, args[spec.out], st)
 
     def do_sprint(self, spec, ins, args, st):
@@ -644,7 +697,7 @@ class Models:
             for a, v in zip(ins.args, args):
                 e.rules.sending(ins, v, st)
             return self.ret(ins, UNKNOWN, st)
-        length = spec.len if spec.len is not None else self.last_int(ins)
+        length = spec.len if spec.len is not None else self.count_of(ins, after=i)
         size = self.arg(args, length)
         if size is not None:
             e.rules.length(ins, None, None, size, ins.args[length], st, src=args[i], src_expr=ins.args[i])

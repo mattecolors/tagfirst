@@ -88,6 +88,11 @@ MIN_ITERATIONS = 10_000
 TEST_CODE = re.compile(r"(^|[/_\-])(tests?|unittests?|testing|fuzz)([/_.\-]|$)", re.I)
 PASSWORD = frozenset(("password", "passwd", "passphrase", "passcode", "pwd", "pin"))
 MIN_TAG = 8
+ABOUT = frozenset(("file", "filename", "path", "type", "sz", "size", "len", "n", "num", "count", "slot", "id"))
+# Functions that look at data to decide whether it is any good, or get rid of it.
+JUDGES = frozenset(("crc", "crc16", "crc32", "check", "verify", "validate", "valid", "hash", "sha", "sha256", "mac", "hmac", "cmac",
+                     "compare", "cmp", "unpad", "strip", "decrypt", "clear", "wipe", "zero", "free", "release", "debug",
+                     "copy", "move", "append", "reverse", "swap"))
 CLOCKISH = frozenset(("time", "start", "started", "last", "expiry", "expires", "deadline", "timeout", "tick", "ticks", "ms", "session"))
 CODE = frozenset(("update", "firmware", "image", "install", "fw", "app", "upgrade", "ota", "bootloader", "package"))
 NOT_CODE = frozenset(("cfg", "config", "configuration", "settings", "setting", "param", "params", "log", "logs", "key", "keys",
@@ -127,13 +132,15 @@ class Rules:
         self.key_sinks: set[str] = set()
         self.verified_later: set[Pos] = set()
         self.seen: dict[tuple[str, Pos], str] = {}
+        self.maybe_once = False
         self.field_tops: dict[tuple, int | None] = {}  # the largest value each function stores in a field
         self.trips: dict[tuple[str, int], Expr] = {}  # what decides how often a loop runs
 
     # Reporting
 
     def report(self, rule: str, pos: Pos, message: str, value: Value | None = None,
-               note: str = "", cwe: int = 0, data: frozenset = NONE, blame: tuple = (), **extra) -> None:
+               note: str = "", cwe: int = 0, data: frozenset = NONE, blame: tuple = (),
+               severity: str = "", **extra) -> None:
         frame = self.e.frame
         if not frame.final:
             return
@@ -141,7 +148,7 @@ class Rules:
         if note:
             steps.append(Step(pos, note))
         frame.findings.append(Finding(rule, pos, frame.fn.name, message, steps, cwe or RULES[rule].cwe,
-                                      extra, frozenset(o.site[-1] for o in data), passed=self.passed_in(*blame)))
+                                      extra, frozenset(o.site[-1] for o in data), severity, passed=self.passed_in(*blame)))
 
     def passed_in(self, *exprs) -> tuple:
         """The parameters behind these expressions, or nothing if any of them is not from a parameter."""
@@ -155,6 +162,15 @@ class Rules:
                 return ()
             out.append(obj)
         return tuple(dict.fromkeys(out))
+
+    def led_here(self, f: Finding, fn: ir.Function, ins: Call) -> Finding:
+        """Add the calls that led to a finding about what a whole path does or leaves out."""
+        if f.rule not in ("rollback", "unverified-image", "verify-toctou", "verify-after-use") or f.extra.get("led", 0) >= 3:
+            return f
+        if any(s.pos == ins.pos for s in f.steps):
+            return f
+        return replace(f, extra={**f.extra, "led": f.extra.get("led", 0) + 1},
+                       steps=[Step(ins.pos, f"{self.e.frame.fn.name}() calls {fn.name}()"), *f.steps])
 
     def lift(self, f: Finding, fn: ir.Function, ins: Call) -> Finding:
         """The same finding, seen from the call that handed over the bad value."""
@@ -194,6 +210,10 @@ class Rules:
         name = name or (show(expr).lstrip("&") if expr is not None else "the nonce set earlier")
         same_key = [p for p, k in v.used if k == owner or k is None or owner is None]
         if v.const:
+            if self.maybe_once:
+                self.report("nonce-reuse", ins.pos, f"{name} is all zero, which is only safe if no two messages share this key",
+                            v, f"used as the nonce in {ins.name}()", check="nonce", blame=(blame,), severity="medium")
+                return
             what = "all zero" if v.exact == 0 else "a compile-time constant"
             self.report("nonce-reuse", ins.pos, f"{name} is {what}, so every message uses the same nonce", v,
                         f"used as the nonce in {ins.name}()", check="nonce", blame=(blame,))
@@ -295,6 +315,32 @@ class Rules:
         elif installs and self._from_outside(data):
             self.version(ins, data, st, f"{where} is programmed", addr)
 
+    def staged(self, ins: Call, data: Value, st: State) -> None:
+        again = self._reread(data, st) if data.taint else None
+        if again:
+            self.report("verify-toctou", ins.pos, f"{ins.name}() writes a second read of {again}, not the one that was verified",
+                        data, "written here", check="toctou", data=data.taint)
+
+    def activate(self, ins: Call, st: State) -> None:
+        """From here on the device runs the other image. Was it checked, and is it newer?"""
+        image = st.get(("!staged",))
+        checked = bool(st.objs.get("!verified"))
+        if image is not None and image.taint and not checked:
+            self.report("unverified-image", ins.pos, f"{ins.name}() switches to an image from {self._where_from(image)} that no "
+                        "check has passed", image, "the device runs it from here on", check="tamper", data=image.taint)
+        elif (image is not None and image.origin) or checked:
+            self.saw("install", ins.pos, f"{ins.name}() switches to the new image")
+            if st.fact("!vercmp"):
+                return
+            self.version(ins, image or Value(), st, f"{ins.name}() switches to the new image")
+
+    def copied(self, ins: Call, dst: Expr, v: Value) -> None:
+        name = next(iter(ir.names_in(dst)), "")
+        if self.e.frame.final and v.labels & {"WEAKRNG", "TIME"} and not v.labels & {"RNG", "STORED", "SECRET", "FROMFLASH"} \
+                and self.e.apis.is_a("security_value", name) and not self.e.apis.is_a("not_secret", name) \
+                and not words(name) & CLOCKISH and not self.e.apis.is_a("nonce_like", name):
+            self._weak_random(ins.pos, name, v)
+
     def boot(self, ins: Call, target: Value, st: State, addr: Expr | None = None) -> None:
         if target.taint:
             self.report("unverified-image", ins.pos, "jump target comes from outside", target, "control transfers here",
@@ -332,8 +378,14 @@ class Rules:
             message = f"{what} and nothing has compared its version with the installed one"
         self.report("rollback", ins.pos, message, data, what, check="rollback", blame=(by,))
 
+    def _versionish(self, e: Expr) -> bool:
+        return any(self.e.apis.is_a("version", n) for n in ir.names_in(e))
+
     def assumed(self, a: Expr, op: str, b: Expr, va: Value, vb: Value, st: State) -> None:
         """Called with the state on the side of a branch where `a op b` holds."""
+        if op != "!=" and not (_root(a) and _root(a) == _root(b)) and any(self._versionish(x) for x in (a, b)) \
+                and 0 not in (va.exact, vb.exact):
+            st.put(("!vercmp",), Value(1, 1))
         for x, y, ex, ey, good in ((va, vb, a, b, (">", ">=", "==")), (vb, va, b, a, ("<", "<=", "=="))):
             if op in good and "VERSION" in x.labels and x.origin and y.exact != 0 \
                     and not (_root(ex) and _root(ex) == _root(ey)):
@@ -418,6 +470,9 @@ class Rules:
         data = self.e.pointee(v, st)
         name = next(iter(ir.names_in(e)), "")
         named = self.e.apis.secret_name(name) and not data.const and not _dictionary_key(e, name)
+        if not named and name and (words(name) & ABOUT or e.type.kind == "int" and not self.e.apis.is_a("secret", name)
+                                   and isinstance(e, (ir.Var, ir.Field))):
+            return  # key_type, n_keys, keyFile
         if not named and not data.const and data.labels & {"MAC", "RNG", "HASH"}:
             root = _root(e.of if isinstance(e, ir.Addr) else e)
             named = root in self.key_sinks  # printed here, used as a key elsewhere
@@ -540,6 +595,9 @@ class Rules:
                     check="length", data=size.taint | dst.taint)
 
     def _offset(self, ins, dst: Value, expr: Expr) -> None:
+        heap = [self.e.models.heap.get(p.loc) for p in self.e.targets(dst)]
+        if heap and all(h is not None and dst.taint <= h for h in heap):
+            return  # allocated for this many
         sizes = [self.e.whole(p) for p in self.e.targets(dst)]
         if dst.capped and (dst.hi is None or None in sizes or dst.hi <= min(sizes, default=0)):
             return
@@ -600,6 +658,10 @@ class Rules:
                 if i is not None and v.taint:
                     self._until_told(ins, dst, i, v, st)
         name = next(iter(ir.names_in(dst)), "")
+        if isinstance(dst, ir.Field) and dst.type.is_pointer and v.ptrs and self.e.apis.secret_name(name):
+            data = self.e.pointee(v, st)
+            if data.const and data.exact != 0:  # config.pKey = key
+                self.key(Call(None, f"{show(dst)} =", None, [ins.src], ins.pos), ins.src, data, st)
         clock = "TIME" in v.labels and not v.labels & {"RNG", "STORED", "SECRET"} and not words(name) & CLOCKISH
         if ("WEAKRNG" in v.labels or clock) and self.e.apis.is_a("security_value", name) \
                 and (words(name) >= {"session", "id"} or not self.e.apis.is_a("not_secret", name)):
@@ -683,16 +745,24 @@ class Rules:
 
     def handed_on(self, ins: Call, args: list[Value], st: State) -> None:
         """Data goes to code outside the program between the check and the test of its result."""
-        waiting = st.objs.get("!verified")
-        if not waiting or st.fact("!tested") or "!tested" not in st.objs or not ins.name \
-                or self.e.apis.guess(ins.name) is not None \
+        if not ins.name or self.e.apis.guess(ins.name) is not None \
                 or self.e.project.function(ins.name, self.e.frame.fn.file) is not None:
+            return
+        if not words(ins.name) & JUDGES:
+            for a, v in zip(ins.args, args):
+                data = self.e.pointee(v, st)
+                if "PLAIN" in data.labels and data.taint and (v.ptrs or data.labels & {"PLAIN"}):
+                    self.report("unauth-crypto", ins.pos, f"{show(a)} was decrypted but nothing has authenticated it, and "
+                                f"{ins.name}() acts on it", data, f"given to {ins.name}()", check="tamper", data=data.taint)
+                    return
+        waiting = st.objs.get("!verified")
+        if not waiting or st.fact("!tested") or "!tested" not in st.objs:
             return
         for a, v in zip(ins.args, args):
             if not v.ptrs:
                 continue
             data = self.e.pointee(v, st)
-            for (o,), cell in waiting.items():
+            for (o,), cell in (waiting or {}).items():
                 if o in data.taint and o not in self.e.cleaned(st):
                     for pos in sorted(cell.checks, key=lambda p: (p.file, p.line)):
                         if pos in self.e.checks:

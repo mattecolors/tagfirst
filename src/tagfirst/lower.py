@@ -664,7 +664,10 @@ class Lowerer:
         return Const(size, label, type=U32)
 
     def x_offsetof_expression(self, n: Node) -> Expr:
-        return opaque(text(n))
+        t = self.project.type_descriptor(n.child_by_field_name("type"), self.file)
+        at = self.project.layout.offset(t, text(n.child_by_field_name("member"))) if t.kind == "struct" \
+            and not any(c.type == "ERROR" for c in n.children) else None
+        return opaque(text(n)) if at is None else Const(at, " ".join(text(n).split()), type=U32)
 
     def x_alignof_expression(self, n: Node) -> Expr:
         return opaque(text(n))

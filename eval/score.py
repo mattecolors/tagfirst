@@ -54,7 +54,8 @@ def scan(folder: Path) -> dict[tuple[str, int, str], set[int]]:
     """Each finding, with every line of the same file that its explanation goes through."""
     found: dict = {}
     for unit in units(folder):
-        for f in Engine(Project([unit], root=ROOT), Apis()).run():
+        shared = [folder / "fw.h"] if (folder / "fw.h").exists() else []  # as the build would see it
+        for f in Engine(Project([unit, *shared], root=ROOT), Apis()).run():
             path = {s.pos.line for s in f.steps if s.pos.file == f.pos.file} | {f.pos.line}
             found.setdefault((f.pos.file, f.pos.line, f.rule), set()).update(path)
     return found

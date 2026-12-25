@@ -12,7 +12,7 @@ KINDS = {
     "source", "flash_read", "flash_write", "decrypt", "encrypt", "stream", "verify", "set_key",
     "hash", "hash_update", "hash_final", "mac", "mac_update", "mac_final", "compare", "kdf",
     "rng", "weak_rng", "time", "uid", "wipe", "memset", "copy", "strcopy", "alloc", "send",
-    "log", "boot", "key_load", "halt", "pass", "pure", "strlen", "sprint", "parse", "seed", "stored", "cost", "find", "block",
+    "log", "boot", "key_load", "halt", "pass", "pure", "strlen", "sprint", "parse", "seed", "stored", "cost", "find", "block", "stage", "activate", "hex",
 }
 
 
@@ -98,6 +98,10 @@ class Apis:
 
     def region_is(self, kind: str, region: str | None) -> bool:
         return bool(region) and any(fnmatch.fnmatchcase(region.upper(), g) for g in self.regions[kind])
+
+    def mmio_clock(self, base: str, field: str) -> bool:
+        return (any(fnmatch.fnmatchcase(base.upper(), g) for g in self.mmio["clock_base"])
+                and field.upper() in self.mmio["clock_field"])
 
     def mmio_source(self, base: str, field: str) -> bool:
         return (any(fnmatch.fnmatchcase(base.upper(), g) for g in self.mmio["base"])

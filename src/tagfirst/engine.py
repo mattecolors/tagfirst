@@ -29,6 +29,7 @@ MAX_DEPTH = 14
 MAX_CONTEXTS, MAX_CONTEXTS_SMALL, SMALL = 6, 40, 12
 WIDEN_AFTER = 3
 MAX_VISITS = 30
+XORED = frozenset(["XOR"])
 NEGATED = {"<": ">=", ">=": "<", ">": "<=", "<=": ">", "==": "!=", "!=": "=="}
 FLIPPED = {"<": ">", ">": "<", "<=": ">=", ">=": "<=", "==": "==", "!=": "!="}
 
@@ -230,7 +231,8 @@ class Engine:
         if inner.kind not in ("int", "void"):
             return False
         bluetooth = any(q.type.kind == "ptr" and q.type.inner is not None and q.type.inner.tag == "bt_conn" for q in fn.params)
-        return self.apis.is_a("payload", p.name) and any(self._is_count(q) for q in fn.params) \
+        text = inner.kind == "int" and inner.bits == 8 and inner.signed  # text ends itself
+        return self.apis.is_a("payload", p.name) and (text or any(self._is_count(q) for q in fn.params)) \
             and (bluetooth or receives)
 
     @staticmethod
@@ -432,8 +434,13 @@ class Engine:
             region = next((loc[0][1:] for loc, _ in places if loc[0][0] == "@"), None)
             return Value(ptrs=frozenset(Ptr(loc) for loc, _ in places), region=region)
         out = None
+        element = show(e.index) if isinstance(e, Deref) and e.index is not None and "!elem" in st.objs else None
         for loc, _ in places:
             v = self.read(loc, t, st, e)
+            known = st.get(("!elem", loc, element)) if element is not None else None
+            if known is not None:
+                v = v.but(lo=v.lo if known.lo is None else high_of(v.lo, known.lo),
+                          hi=v.hi if known.hi is None else low_of(v.hi, known.hi), capped=v.capped or known.capped, cases=())
             out = v if out is None else join_values(out, v)
         if out is None:
             out = UNKNOWN
@@ -448,8 +455,9 @@ class Engine:
     def read(self, loc: Loc, t: CType, st: State, e: Expr | None = None) -> Value:
         if t.kind == "struct":
             return self.content(Ptr(loc), st)
-        v = st.get(loc)
-        if v is None:
+        clock = loc[0][0] == "@" and isinstance(e, Field) and self.apis.mmio_clock(loc[0][1:], e.name)
+        v = st.get(loc) if not clock else None
+        if v is None and not clock:
             v = inherited(st, loc)
         if v is None:
             v = self._default(loc, e)
@@ -470,6 +478,8 @@ class Engine:
             return Value(const=True, lit=loc[1].encode("latin-1", "replace"))
         if isinstance(e, Field):
             base = next((n for n in ir.names_in(e.base)), "") or (obj[1:] if obj[0] == "@" else "")
+            if self.apis.mmio_clock(base, e.name):
+                return Value(labels=frozenset(["TIME"]), trace=(Step(self.position, f"timer register {base}->{e.name}"),))
             if self.apis.mmio_source(base, e.name):
                 return self.models.fresh(f"{base}->{e.name}", self.position)
         if obj[0] == "@":
@@ -482,6 +492,8 @@ class Engine:
     def region_content(self, region: str, pos: Pos | None) -> Value:
         """What a named flash region holds before this program has written to it."""
         external = self.apis.region_is("external", region)
+        if self.apis.region_is("identity", region):
+            return Value(labels=frozenset(["UID"]), region=region)
         if external or self.apis.region_is("staging", region):
             # On-chip flash gives the same bytes every time it is read. An external
             # chip can be swapped or emulated, so each read of it is new data.
@@ -650,13 +662,16 @@ class Engine:
     def _binary(self, e: Bin, st: State) -> Value:
         a, b = self.eval(e.a, st), self.eval(e.b, st)
         if e.op in COMPARE:
+            if e.op in ("==", "!=") and b.exact == 0 and "XOR" in a.labels and a.hashed:
+                return self._no_difference(e, a, st)
             return self._compare_value(e.op, a, b)
         if e.type.is_pointer or a.ptrs or b.ptrs:
             return self._pointer_math(e, a, b)
         base = Value(
             capped=(a.capped or not a.taint) and (b.capped or not b.taint),
             taint=a.taint | b.taint, origin=a.origin | b.origin, hashed=a.hashed | b.hashed,
-            labels=a.labels | b.labels, const=a.const and b.const, checks=a.checks | b.checks,
+            labels=a.labels | b.labels | (XORED if e.op == "^" and "MAC" in a.labels | b.labels else NONE),
+            const=a.const and b.const, checks=a.checks | b.checks,
             region=_join_region(a, b), trace=(a if a.taint or not b.taint else b).trace)
         if e.op == "min":
             tops = [x.hi for x in (a, b) if x.hi is not None and x.hi < OPAQUE]
@@ -742,6 +757,11 @@ class Engine:
                      taint=p.taint | i.taint, origin=p.origin | i.origin, trace=i.trace,
                      labels=p.labels | (i.labels & {"WRAP", "UNDER"}))
 
+    def _no_difference(self, e: Bin, a: Value, st: State) -> Value:
+        """`diff |= mac[i] ^ given[i]` over the tag, and now `diff == 0`: a comparison written out by hand."""
+        ins = Call(None, "comparison", None, [], self._position)
+        return self.models.outcome(ins, a.hashed, 1 if e.op == "==" else 0, st, a)
+
     def _compare_value(self, op: str, a: Value, b: Value) -> Value:
         out = Value(checks=a.checks | b.checks, cases=self._map_cases(op, a, b))
         if out.cases and all(c.lo == c.hi for c in out.cases):
@@ -792,6 +812,12 @@ class Engine:
         if decide(op, va, vb) is False:
             return None
         out = st.copy()
+        if "XOR" in va.labels and va.hashed and vb.exact == 0 and op in ("==", "!="):
+            if op == "==":
+                for o in va.hashed:
+                    out.put(("!clean", o), number(1))
+                    out.put(("!verified", o), Value(1, 1))
+            out.put(("!tested",), number(1))
         self._bound(a, op, vb, out)
         self._bound(b, FLIPPED[op], va, out)
         pa, pb = self.places(a, st), self.places(b, st)
@@ -903,6 +929,15 @@ class Engine:
                               labels=v.labels | (other.labels & {"WRAP", "UNDER", "SIGN", "GIVEN"}))
         if op in (">", ">=") and lo is not None and lo >= 0:
             new = new.but(labels=new.labels - {"SUB"})
+        if isinstance(e, Deref) and e.index is not None:
+            # One element was tested. The rest of the array is as it was.
+            st.put(("!elem", loc, show(e.index)), Value(new.lo, new.hi, capped=new.capped))
+            return
+        if op == "!=" and other.exact == 0 and not v.cases and e.type.kind == "int" and e.type.signed \
+                and (v.lo is None or v.lo <= e.type.range[0]) and (v.hi is None or v.hi >= e.type.range[1]):
+            new = new.but(lo=e.type.range[0], hi=e.type.range[1], cases=(Case(e.type.range[0], -1), Case(1, e.type.range[1])))
+            st.put(loc, new)
+            return
         if v.cases:
             keep = [c for c in v.cases if decide(op, Value(c.lo, c.hi), other) is not False]
             if keep:
@@ -1025,6 +1060,9 @@ class Engine:
             cells = st.objs.get(fact)
             if cells and any(loc in p for p in cells):
                 st.objs[fact] = {p: v for p, v in cells.items() if loc not in p}
+        cells = st.objs.get("!elem")
+        if cells:
+            st.objs["!elem"] = {p: v for p, v in cells.items() if p[0] != loc}
 
     def initialize(self, loc: Loc, t: CType, init: Expr, st: State, pos: Pos) -> None:
         note = (Step(pos, f"{loc[-1].split('::')[-1]} is initialised with fixed bytes"),)
@@ -1183,7 +1221,8 @@ class Engine:
             summary = cache[key] = self.solve(fn, entry, frame.depth + 1)
         frame.kinds |= summary.kinds
         if frame.final:
-            frame.findings += [self.rules.lift(f, fn, ins) if f.passed else f for f in summary.findings]
+            frame.findings += [self.rules.lift(f, fn, ins) if f.passed else self.rules.led_here(f, fn, ins)
+                               for f in summary.findings]
         if summary.exit is None:
             return None
         self._position = ins.pos
@@ -1197,7 +1236,7 @@ class Engine:
         """The part of the caller's state the callee can see. This is the memo key, so
         leaving out what it cannot touch is what makes calls share results."""
         entry = State()
-        todo = [obj for obj in st.objs if (is_fact(obj) and obj not in ("!le", "!trip", "!sum")) or obj[0] == "@"]
+        todo = [obj for obj in st.objs if (is_fact(obj) and obj not in ("!le", "!trip", "!sum", "!elem")) or obj[0] == "@"]
         todo += [obj for obj in fn.globals_used if obj in st.objs]
         for p, v in zip(fn.params, args):
             self.types[p.obj] = p.type
@@ -1229,7 +1268,7 @@ class Engine:
             exit = exit.copy()
             exit.objs["!flashed"] = {self._from_here(k, fn, ins): v for k, v in flashed.items()}
         for obj, cells in exit.objs.items():
-            if not obj.startswith(local) and obj not in ("!le", "!trip", "!sum"):
+            if not obj.startswith(local) and obj not in ("!le", "!trip", "!sum", "!elem"):
                 out.objs[obj] = cells
         if "!le" in out.objs:
             same = {obj for obj, cells in out.objs.items() if st.objs.get(obj) is cells}

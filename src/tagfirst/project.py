@@ -218,7 +218,8 @@ class Project:
         for f in options:
             if f.file == file:
                 return f
-        return next((f for f in options if not f.static), None)
+        # A `static inline` in a header is there for whoever includes it.
+        return next((f for f in options if not f.static or f.file.endswith(".h")), None)
 
     @staticmethod
     def _has_storage(node: Node, word: str) -> bool:
