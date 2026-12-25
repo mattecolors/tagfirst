@@ -24,6 +24,10 @@ from .lower import COMPARE, OPAQUE, Lowerer
 from .project import Project, fold_binary
 
 MAX_DEPTH = 14
+# Functions that take bytes and a count without the bytes being a message to take apart.
+NOT_PARSING = frozenset(("encrypt", "enc", "seal", "sign", "hash", "sha256", "digest", "mac", "hmac", "cmac", "crc", "pad", "log",
+                         "wipe", "copy", "append", "put", "set", "sha", "aes", "random", "test", "selftest", "init",
+                         "send", "tx", "transmit", "encode", "build", "create", "make"))
 # How many distinct argument patterns to analyse per function. Small functions get
 # more, because read helpers are small, called from everywhere, and must not be missed.
 MAX_CONTEXTS, MAX_CONTEXTS_SMALL, SMALL = 6, 40, 12
@@ -94,7 +98,8 @@ class Engine:
     # Whole program
 
     def run(self) -> list:
-        lowerer = Lowerer(self.project, lambda n: n in self.apis.exact and not n.isupper(),
+        lowerer = Lowerer(self.project, lambda n: n in self.apis.exact and (
+            not n.isupper() or any(s.tag_len is not None for s in self.apis.exact[n])),
                           self.apis.names["asserts"])
         for defs in self.project.functions.values():
             for d in defs:
@@ -227,18 +232,36 @@ class Engine:
         receives = bool(words(fn.name) & self.apis.names["receives"])
         if inner.kind == "struct":
             s = self.layout.structs.get(inner.tag)
-            return receives and s is not None and any("payload" in words(name) for name, _ in s.fields)
+            fields = {name for name, _ in s.fields} if s is not None else set()
+            return receives and (any("payload" in words(name) for name in fields)
+                                 or "data" in fields and bool(fields & {"len", "length", "size"}))
         if inner.kind not in ("int", "void"):
             return False
         bluetooth = any(q.type.kind == "ptr" and q.type.inner is not None and q.type.inner.tag == "bt_conn" for q in fn.params)
         text = inner.kind == "int" and inner.bits == 8 and inner.signed  # text ends itself
-        return self.apis.is_a("payload", p.name) and (text or any(self._is_count(q) for q in fn.params)) \
-            and (bluetooth or receives)
+        counts = [q for q in fn.params if self._is_count(q)]
+        if inner.bits == 8 and not text and counts and not words(fn.name) & NOT_PARSING and self._turns_down_short_ones(fn, counts[0]):
+            return True
+        return self.apis.is_a("payload", p.name) and (text or bool(counts)) and (bluetooth or receives)
+
+    @staticmethod
+    def _turns_down_short_ones(fn: Function, count: Var) -> bool:
+        """`if (n < 9) return` or `if (n != sizeof m) return` is how code that takes messages apart begins."""
+        for b in fn.blocks:
+            c = b.end.cond if isinstance(b.end, Branch) else None
+            if not isinstance(c, Bin) or c.op not in ("<", "<=", ">", ">=", "!=", "=="):
+                continue
+            a, x, op = _uncast(c.a), _uncast(c.b), c.op
+            if x == count:
+                a, x, op = x, a, {"<": ">", ">": "<", "<=": ">=", ">=": "<="}.get(op, op)
+            if a == count and isinstance(x, Const) and x.value > 1 and op in ("<", "<=", ">=", "!=", "=="):
+                return True
+        return False
 
     @staticmethod
     def _is_count(p: Var) -> bool:
         from .rules import LENGTH
-        return p.type.kind == "int" and bool(words(p.name) & LENGTH)
+        return p.type.kind == "int" and (bool(words(p.name) & LENGTH) or p.name.lower().endswith("len"))
 
     def _counts_from_outside(self, fn: Function, st: State) -> None:
         """The length that comes with a packet is as much the sender's choice as the bytes are."""
@@ -254,7 +277,9 @@ class Engine:
     def _is_packet(self, p: Var) -> bool:
         inner = p.type.inner
         return inner is not None and inner.kind in ("int", "struct", "void") and (
-            self.apis.is_a("packet", p.name) or (inner.kind == "struct" and self.apis.is_a("packet", inner.tag)))
+            self.apis.is_a("packet", p.name) or (inner.kind == "struct" and (
+                self.apis.is_a("packet", inner.tag)
+                or inner.const and self.apis.is_a("packet", self.project.struct_names.get(inner.tag, "")))))
 
     def related(self, a: str, b: str) -> bool:
         """True if one function is the other or calls it. Two unrelated callers of one
@@ -440,7 +465,7 @@ class Engine:
             known = st.get(("!elem", loc, element)) if element is not None else None
             if known is not None:
                 v = v.but(lo=v.lo if known.lo is None else high_of(v.lo, known.lo),
-                          hi=v.hi if known.hi is None else low_of(v.hi, known.hi), capped=v.capped or known.capped, cases=())
+                          hi=v.hi if known.hi is None else low_of(v.hi, known.hi), capped=v.capped or known.capped, labels=v.labels | known.labels, cases=())
             out = v if out is None else join_values(out, v)
         if out is None:
             out = UNKNOWN
@@ -929,9 +954,12 @@ class Engine:
                               labels=v.labels | (other.labels & {"WRAP", "UNDER", "SIGN", "GIVEN"}))
         if op in (">", ">=") and lo is not None and lo >= 0:
             new = new.but(labels=new.labels - {"SUB"})
+        if op == "==" and other.taint:
+            # As good as the other one is. TIED: whatever limits that one together with something else counts too.
+            new = new.but(labels=new.labels | ({"TIED"} if other.capped else {"VAGUE"}))
         if isinstance(e, Deref) and e.index is not None:
             # One element was tested. The rest of the array is as it was.
-            st.put(("!elem", loc, show(e.index)), Value(new.lo, new.hi, capped=new.capped))
+            st.put(("!elem", loc, show(e.index)), Value(new.lo, new.hi, capped=new.capped, labels=new.labels & {"VAGUE", "TIED"}))
             return
         if op == "!=" and other.exact == 0 and not v.cases and e.type.kind == "int" and e.type.signed \
                 and (v.lo is None or v.lo <= e.type.range[0]) and (v.hi is None or v.hi >= e.type.range[1]):
@@ -1032,6 +1060,8 @@ class Engine:
             v = v.but(labels=v.labels - {"WRAP"})
         if self.frame.final:
             self.rules.store(ins, v, st)
+            if v.cases and isinstance(dst, Var) and (ins.pos, dst.obj) in self.frame.fn.unread:
+                self.rules.unread(ins, v, st)
         if isinstance(dst, Deref) and (v.origin or v.taint):
             at = self.eval(dst.ptr, st)
             if at.region and self.apis.region_is("boot", at.region):
@@ -1119,6 +1149,8 @@ class Engine:
         args = [self.eval(a, st) for a in ins.args]
         if any(v.checks for v in args):
             st.put(("!tested",), number(1))  # by whatever is being called
+        if self.frame.final and ins.name:
+            self.rules.ecb_by_name(ins, args)
         generic = ins.target is not None and "_" not in ins.name  # ops->read is not read()
         spec = self.apis.find(ins.name, len(args)) if ins.name and not generic else None
         if spec is not None:
@@ -1175,6 +1207,12 @@ class Engine:
     def unknown_call(self, ins: Call, args: list[Value], st: State) -> State:
         if self.frame.final:
             self.rules.handed_on(ins, args, st)
+            at = self.project.formats.get(ins.name)
+            if at is not None and at < len(args):
+                self.rules.formatted(ins, ins.args[at], args[at], st, last=at + 1 == len(args))
+            for i, v in enumerate(args[1:], 1):
+                if v.taint and "UNDER" in v.labels and args[i - 1].ptrs:
+                    self.rules.length(ins, None, None, v, ins.args[i], st, src=args[i - 1], src_expr=ins.args[i - 1])
         for a, v in zip(ins.args, args):
             self.consumed |= v.checks
             if a.type.inner is not None and a.type.inner.const:

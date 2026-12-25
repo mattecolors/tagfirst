@@ -197,6 +197,7 @@ class Function:
     params_assigned: set[str] = field(default_factory=set)
     aliases: dict[str, str] = field(default_factory=dict)  # local -> the parameter it is another name for
     has_asm: bool = False
+    unread: set[tuple] = field(default_factory=set)  # (position, variable) of assignments overwritten before anyone looks
     clears: tuple[int, bool] | None = None  # which parameter it fills with zeros, and if the compiler must keep that
 
 
@@ -255,7 +256,7 @@ def handed_in(e) -> str | None:
         if isinstance(e, Cast):
             e = e.a
         elif isinstance(e, Bin) and e.op in ("+", "-"):
-            e = e.a if e.a.type.is_pointer or isinstance(e.b, Const) or not e.b.type.is_pointer else e.b
+            e = e.b if isinstance(e.a, Const) or e.b.type.is_pointer and not isinstance(e.b, Const) else e.a
         elif isinstance(e, Addr) and isinstance(e.of, Deref):
             e = e.of.ptr
         else:

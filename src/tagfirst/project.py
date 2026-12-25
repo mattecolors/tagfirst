@@ -111,6 +111,7 @@ class Project:
         self.enums: dict[str, int | None] = {}
         self.globals: dict[str, list[Global]] = {}
         self.functions: dict[str, list[FuncDef]] = {}
+        self.formats: dict[str, int] = {}  # name -> position of the format, for printf-like functions
         self.lines: dict[str, list[str]] = {}
         self.line_count = 0
         self.parse_errors: dict[str, int] = {}
@@ -207,9 +208,22 @@ class Project:
 
     def _add_function(self, node: Node, file: str) -> None:
         name, _ = self.declarator(node.child_by_field_name("declarator"), INT, file)
+        self._note_format(name, node.child_by_field_name("declarator"), file)
         if name:
             self.functions.setdefault(name, []).append(
                 FuncDef(name, file, node, self._has_storage(node, "static")))
+
+    def _note_format(self, name: str, node: Node | None, file: str) -> None:
+        """void log_line(int level, const char *fmt, ...) takes a format just before the dots."""
+        while node is not None and node.type != "function_declarator":
+            node = node.child_by_field_name("declarator")
+        plist = node.child_by_field_name("parameters") if node is not None else None
+        if plist is None or plist.child_count < 5 or plist.children[-2].type not in ("variadic_parameter", "..."):
+            return
+        named = [p for p in plist.children if p.type == "parameter_declaration"]
+        t = self.declarator(named[-1].child_by_field_name("declarator"), self.base_type(named[-1], file), file)[1]
+        if t.kind == "ptr" and t.inner.kind == "int" and t.inner.bits == 8:
+            self.formats[name] = len(named) - 1
 
     def function(self, name: str, file: str) -> FuncDef | None:
         options = self.functions.get(name)
@@ -240,6 +254,9 @@ class Project:
 
     def _add_globals(self, node: Node, file: str) -> None:
         base = self.base_type(node, file)
+        for decl in node.children_by_field_name("declarator"):
+            if decl.type in ("function_declarator", "pointer_declarator"):
+                self._note_format(self.declarator(decl, base, file)[0], decl, file)
         if self._has_storage(node, "extern"):
             return
         static = self._has_storage(node, "static")

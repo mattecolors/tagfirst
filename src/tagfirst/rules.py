@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 from collections import Counter
 import re
+from functools import cached_property
 from dataclasses import dataclass, field, replace
 
 from . import ir
@@ -92,7 +93,7 @@ ABOUT = frozenset(("file", "filename", "path", "type", "sz", "size", "len", "n",
 # Functions that look at data to decide whether it is any good, or get rid of it.
 JUDGES = frozenset(("crc", "crc16", "crc32", "check", "verify", "validate", "valid", "hash", "sha", "sha256", "mac", "hmac", "cmac",
                      "compare", "cmp", "unpad", "strip", "decrypt", "clear", "wipe", "zero", "free", "release", "debug",
-                     "copy", "move", "append", "reverse", "swap"))
+                     "copy", "move", "append", "reverse", "swap", "lookup", "find", "search"))
 CLOCKISH = frozenset(("time", "start", "started", "last", "expiry", "expires", "deadline", "timeout", "tick", "ticks", "ms", "session"))
 CODE = frozenset(("update", "firmware", "image", "install", "fw", "app", "upgrade", "ota", "bootloader", "package"))
 NOT_CODE = frozenset(("cfg", "config", "configuration", "settings", "setting", "param", "params", "log", "logs", "key", "keys",
@@ -133,6 +134,7 @@ class Rules:
         self.verified_later: set[Pos] = set()
         self.seen: dict[tuple[str, Pos], str] = {}
         self.maybe_once = False
+        self.kept_hash: set[tuple] = set()  # reads that went into a hash which outlives the call
         self.field_tops: dict[tuple, int | None] = {}  # the largest value each function stores in a field
         self.trips: dict[tuple[str, int], Expr] = {}  # what decides how often a loop runs
 
@@ -206,7 +208,7 @@ class Rules:
 
     def nonce(self, ins: Call, expr: Expr | None, v: Value, owner, encrypting: bool, name: str = "",
               blame: Expr | None = None) -> None:
-        blame = blame or expr
+        blame = blame or self._filled_from(expr) or expr
         name = name or (show(expr).lstrip("&") if expr is not None else "the nonce set earlier")
         same_key = [p for p, k in v.used if k == owner or k is None or owner is None]
         if v.const:
@@ -232,8 +234,30 @@ class Rules:
         elif v.labels & {"WEAKRNG", "TIME"} and not v.labels & {"RNG"}:
             self._weak_random(ins.pos, name, v)
 
+    def _filled_from(self, expr: Expr | None) -> Expr | None:
+        """The parameter that was copied into a local buffer: send(counter) puts counter into iv."""
+        fn = self.e.frame.fn
+        obj = _root(expr.of if isinstance(expr, ir.Addr) else expr) if expr is not None else None
+        if obj is None or not obj.startswith(fn.name + "::") or not fn.params:
+            return None
+        params = {p.obj: p for p in fn.params}
+        for b in fn.blocks:
+            for i in b.instrs:
+                if isinstance(i, Assign):
+                    dst, src = i.dst, i.src
+                elif isinstance(i, Call) and len(i.args) > 1 and (self.e.apis.find(i.name, len(i.args)) or {}).get("kind") == "copy":
+                    dst, src = i.args[0], i.args[1]
+                else:
+                    continue
+                if _root(dst.of if isinstance(dst, ir.Addr) else dst) == obj:
+                    for x in ir.walk(src):
+                        if isinstance(x, ir.Var) and x.obj in params and x.type.kind == "int":
+                            return x
+        return None
+
     def _weak_random(self, pos: Pos, name: str, v: Value) -> None:
-        at = v.trace[0].pos if v.trace else pos
+        here = self.e.frame.fn.name
+        at = next((s.pos for s in v.trace if _enclosing(self.e, s.pos) == here), pos)
         self.report("weak-rng", at, f"{name} is filled from a predictable source", v, f"used for {name}")
 
     def key(self, ins: Call, expr: Expr, v: Value, st: State, through_kdf: bool = False) -> None:
@@ -274,10 +298,14 @@ class Rules:
 
     def _reread(self, v: Value, st: State) -> str | None:
         """Region name, if a different read of the same external memory was the one verified."""
-        checked = {self.e.sites[p[0].site].region for p in (st.objs.get("!verified") or {}) if p[0].site in self.e.sites}
+        sites = {p[0].site for p in st.objs.get("!verified") or {}}
+        checked = {self.e.sites[s].region for s in sites if s in self.e.sites}
+        mapped = next((r for r in checked if self.e.apis.region_is("external", r)), None)  # the same chip, seen as memory
         for o in v.taint:
             info = self.e.sites.get(o.site)
-            if info and info.region and info.region in checked and info.external:
+            if o.site in sites:
+                continue  # this very read was checked; that nobody looked at the answer is another matter
+            if info and info.region and info.external and (info.region in checked or mapped and info.region == "external flash"):
                 return info.region
         return None
 
@@ -308,12 +336,25 @@ class Rules:
             elif "PLAIN" in data.labels:
                 self.report("unauth-crypto", ins.pos, f"decrypted data is stored in {where} with no check on it", data,
                             f"programmed into {where}", check="tamper", data=data.taint, flash=True, blame=(addr,))
+            elif installs and self._checked_in_a_later_call(data):
+                self.report("verify-after-use", ins.pos, f"{where} is programmed piece by piece, and the check over all of it only "
+                            "comes in a later call", data, f"programmed into {where}", check="tamper", data=data.taint, blame=(addr,))
             elif installs:
                 self.report("unverified-image", ins.pos, f"{where} is programmed with data from "
                             f"{self._where_from(data)} that no check has passed", data, f"programmed into {where}",
                             check="tamper", data=data.taint, flash=True, blame=(addr,))
         elif installs and self._from_outside(data):
             self.version(ins, data, st, f"{where} is programmed", addr)
+
+    def _checked_in_a_later_call(self, data: Value) -> bool:
+        """on_block(p, n) { hash_update(&ota.sha, p, n); flash_write(at, p, n); }  with the signature tested at the end."""
+        return bool(self.kept_hash & {o.site for o in data.taint}) and self._checks_somewhere
+
+    @cached_property
+    def _checks_somewhere(self) -> bool:
+        calls = {i.name for f in self.e.functions.values() for b in f.blocks for i in b.instrs if isinstance(i, Call) and i.name}
+        return any(any(s.kind == "verify" for s in self.e.apis.exact.get(c, ()))
+                   or (self.e.apis.guess(c) or {}).get("kind") == "verify" for c in calls)
 
     def staged(self, ins: Call, data: Value, st: State) -> None:
         again = self._reread(data, st) if data.taint else None
@@ -336,9 +377,11 @@ class Rules:
 
     def copied(self, ins: Call, dst: Expr, v: Value) -> None:
         name = next(iter(ir.names_in(dst)), "")
+        if words(name) <= {"out", "buf", "dst", "p", "s", "str"} and "WEAKRNG" in v.labels:
+            name = self.e.frame.fn.name  # char *session_cookie(char *out)
         if self.e.frame.final and v.labels & {"WEAKRNG", "TIME"} and not v.labels & {"RNG", "STORED", "SECRET", "FROMFLASH"} \
                 and self.e.apis.is_a("security_value", name) and not self.e.apis.is_a("not_secret", name) \
-                and not words(name) & CLOCKISH and not self.e.apis.is_a("nonce_like", name):
+                and ("WEAKRNG" in v.labels or not words(name) & CLOCKISH) and not self.e.apis.is_a("nonce_like", name):
             self._weak_random(ins.pos, name, v)
 
     def boot(self, ins: Call, target: Value, st: State, addr: Expr | None = None) -> None:
@@ -362,7 +405,8 @@ class Rules:
                 self.report("unverified-image", ins.pos, f"boots an image from {self._where_from(image)} on a path "
                             "where no check has passed", image, "control transfers here", check="tamper", data=image.taint,
                             blame=(addr,))
-        elif self._from_outside(image) and "VERCHECKED" not in image.labels:
+        elif self._from_outside(image) and "VERCHECKED" not in image.labels and (target.region or any(
+                self.e.sites[o.site].region for o in image.origin if o.site in self.e.sites)):
             self.version(ins, image, st, "the image is booted", addr)
 
     def version(self, ins: Call, data: Value, st: State, what: str, by: Expr | None = None) -> None:
@@ -470,6 +514,8 @@ class Rules:
         data = self.e.pointee(v, st)
         name = next(iter(ir.names_in(e)), "")
         named = self.e.apis.secret_name(name) and not data.const and not _dictionary_key(e, name)
+        if name.lower() in ("pass", "pwd") and e.type.kind in ("ptr", "array") and not data.const:
+            named = True
         if not named and name and (words(name) & ABOUT or e.type.kind == "int" and not self.e.apis.is_a("secret", name)
                                    and isinstance(e, (ir.Var, ir.Field))):
             return  # key_type, n_keys, keyFile
@@ -489,6 +535,10 @@ class Rules:
 
     def leaving(self, frame, ins, st: State) -> None:
         local = frame.fn.name + "::"
+        for p in frame.fn.params if len(self.e.stack) == 1 else ():
+            made = st.get((p.obj, "*")) if p.type.kind == "ptr" and self.e.apis.secret_name(p.name) else None
+            if made is not None and "WEAKKDF" in made.labels and made.trace:
+                self.report("weak-kdf", made.trace[-1].pos, f"{p.name} comes from data that can be guessed or looked up", made)
         for obj, cells in st.objs.items():
             t = self.e.types.get(obj)
             if not obj.startswith(local) or t is None or t.kind not in ("array", "struct") or "$" in obj \
@@ -499,7 +549,7 @@ class Rules:
             if pos is None or not self.e.layout.holds_bytes(t):
                 continue  # a struct of pointers and sizes has no key bytes in it
             for v in cells.values():
-                secret = "SECRET" in v.labels or (obj in self.key_sinks and v.labels & {"MAC", "RNG", "HASH"})
+                secret = "SECRET" in v.labels or "PLAIN" in v.labels and words(name) & {"seed", "mnemonic", "secret", "key"} or (obj in self.key_sinks and v.labels & {"MAC", "RNG", "HASH"})
                 if secret and not v.const and not v.labels & {"UID", "TIME"}:
                     self.report("secret-not-wiped", pos, f"{name} still holds key material when {frame.fn.name}() returns",
                                 v.but(trace=(*v.trace, Step(ins.pos, "returns here"))) if ins is not None else v,
@@ -537,6 +587,11 @@ class Rules:
         if heap and all(h is not None and size.taint <= h for h in heap):
             return
         room = min(rooms) if rooms and None not in rooms else None
+        if room is None and rooms and dst.taint and size.hi is not None \
+                and not size.capped and "VAGUE" not in size.labels:
+            whole = [self.e.whole(p) for p in self.e.targets(dst)]  # the start moves, but the end does not
+            if None not in whole and size.hi > min(whole):
+                room = min(whole)
         for (limit,), seen in (st.objs.get("!wrapcheck") or {}).items():
             # The check that wraps has been reported. This use is the same bug, unless
             # the check would have been too loose even without wrapping.
@@ -586,7 +641,7 @@ class Rules:
         """Offset and length each have a limit, but nothing limits their sum."""
         whole = [self.e.whole(p) for p in self.e.targets(dst)]
         if not size.taint or None in whole or not whole or not (dst.capped and size.capped) \
-                or None in (dst.hi, size.hi) or "VAGUE" in dst.labels | size.labels:
+                or None in (dst.hi, size.hi) or (dst.labels | size.labels) & {"VAGUE", "TIED"}:
             return
         if dst.hi > min(whole) or size.hi > min(whole) or dst.hi + size.hi <= min(whole):
             return  # too big alone is reported elsewhere
@@ -663,7 +718,8 @@ class Rules:
             if data.const and data.exact != 0:  # config.pKey = key
                 self.key(Call(None, f"{show(dst)} =", None, [ins.src], ins.pos), ins.src, data, st)
         clock = "TIME" in v.labels and not v.labels & {"RNG", "STORED", "SECRET"} and not words(name) & CLOCKISH
-        if ("WEAKRNG" in v.labels or clock) and self.e.apis.is_a("security_value", name) \
+        paired = "WEAKRNG" in v.labels and "code" in words(name) and words(name) & {"pair", "pairing", "unlock", "access", "login", "auth"}
+        if paired or ("WEAKRNG" in v.labels or clock) and self.e.apis.is_a("security_value", name) \
                 and (words(name) >= {"session", "id"} or not self.e.apis.is_a("not_secret", name)):
             self._weak_random(ins.pos, show(dst), v)
         if v.taint and "PLAIN" in v.labels and (_is_global(dst, self.e.frame.fn.name) or isinstance(dst, Deref)
@@ -703,16 +759,61 @@ class Rules:
                     f"{show(dst.ptr)} has {min(sizes) // step} elements", v, f"{show(dst)} is written",
                     check="length", data=v.taint)
 
-    def formatted(self, ins: Call, e: Expr, v: Value, st: State) -> None:
-        if isinstance(_strip(e), Str):
+    def formatted(self, ins: Call, e: Expr, v: Value, st: State, last: bool = False) -> None:
+        if isinstance(_strip(e), Str) or not self._interprets(ins):
             return
         text = self.e.pointee(v, st)
         if text.taint:
             self.report("format-string", ins.pos, f"{show(e)} comes from {self._where_from(text)} and is used as the "
                         f"format of {ins.name}()", text, f"{ins.name}() interprets it", data=text.taint, blame=(e,))
+            return
+        fn = self.e.frame.fn
+        root = _root(e.of if isinstance(e, ir.Addr) else e)
+        given = next((p for p in fn.params if p.obj == root), None)
+        if not last or text.const or text.lit is not None or fn.name in self.e.project.formats or root is None:
+            return
+        if given is not None:
+            if len(self.e.stack) == 1 and not words(given.name) & {"fmt", "format"}:
+                self.report("format-string", ins.pos, f"{show(e)} is whatever the caller of {fn.name}() passes in, and it is used "
+                            f"as the format of {ins.name}()", text, f"{ins.name}() interprets it", severity="medium")
+        elif self.e.types.get(root) is not None and self.e.types[root].kind == "array":
+            self.report("format-string", ins.pos, f"{show(e)} is text put together at run time and is used as the format of "
+                        f"{ins.name}()", text, f"{ins.name}() interprets it", severity="medium")
 
-    def weak(self, ins: Call, what: str) -> None:
-        self.report("weak-crypto", ins.pos, f"{ins.name}() {what}")
+    def _interprets(self, ins: Call) -> bool:
+        """A project can have its own print_error(msg) that sends the text as it is."""
+        name, project = ins.name, self.e.project
+        own = project.macro(name, self.e.frame.fn.file)
+        if own is not None and own.params:
+            return own.params[-1] == "..."
+        return name not in project.functions or name in project.formats
+
+    def weak(self, ins: Call, what: str, blame: Expr | None = None) -> None:
+        self.report("weak-crypto", ins.pos, f"{ins.name}() {what}", blame=(blame,))
+
+    def ecb_by_name(self, ins: Call, args: list[Value]) -> None:
+        """run_cipher(CRYP_AES_ECB, key, NULL, in, out, len): the mode is picked by a constant."""
+        mode = next((a.name for a in ins.args if isinstance(a, Const) and "ECB" in a.name.upper().split("_")), None)
+        if mode is None:
+            return
+        unit = max((a.type.inner.bits // 8 for a in ins.args if a.type.is_pointer and a.type.inner is not None
+                    and a.type.inner.kind == "int"), default=1)
+        # One block at a time is how the other modes are built, and a key length is not a data length.
+        sizes = [v.exact for a, v in zip(ins.args, args) if a.type.kind == "int" and getattr(a, "name", "") != mode]
+        if any(n is None or n * unit > 16 and (len(sizes) == 1 or unit > 1 or n not in (24, 32, 128, 192, 256)) for n in sizes):
+            self.weak(ins, f"is told to use {mode}, so equal blocks of data give equal blocks of ciphertext")
+
+    def unread(self, ins: Assign, v: Value, st: State) -> None:
+        """ok = verify(...) ? 0 : 4;  ok = next_step();"""
+        if v.checks:
+            return  # a result nobody tests is reported where it was thrown away
+        ids = {w[1] for c in v.cases for w, n, _ in c.facts if w[0] == "!clean" and n.lo == 1}
+        for o in ids:
+            for pos in (st.get(("!verified", o)) or Value()).checks:
+                if pos in self.e.checks:
+                    self.report("verify-ignored", pos, f"{self.e.checks[pos][0]}() puts its answer in {show(ins.dst)}, which is "
+                                "overwritten before anything looks at it", v, "never read")
+                    return
 
     def tag_length(self, ins: Call, v: Value | None, expr: Expr | None = None) -> None:
         if v is not None and v.exact is not None and 0 < v.exact < MIN_TAG:
@@ -756,7 +857,8 @@ class Rules:
                                 f"{ins.name}() acts on it", data, f"given to {ins.name}()", check="tamper", data=data.taint)
                     return
         waiting = st.objs.get("!verified")
-        if not waiting or st.fact("!tested") or "!tested" not in st.objs:
+        looked = st.get(("!tested",))
+        if not waiting or looked is None or looked.hi == 1:  # tested on at least some of the ways here
             return
         for a, v in zip(ins.args, args):
             if not v.ptrs:

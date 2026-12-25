@@ -27,6 +27,9 @@ SEEN_INSTEAD = {
 DECRYPTING = frozenset(("decrypt", "dec", "decipher", "unseal", "decode"))
 
 
+IDENTITY = frozenset(("eui64", "eui", "uid", "serial", "bdaddr", "devaddr", "deviceid"))
+
+
 class Models:
     def __init__(self, engine):
         self.engine = engine
@@ -90,6 +93,14 @@ class Models:
         for v in args:
             if spec.kind not in ("log", "pass"):
                 e.consumed |= v.checks
+        if spec.kind not in ("log", "pure", "pass", "compare"):
+            told = {x for x in spec.values() if isinstance(x, int)}
+            for i, (a, v) in enumerate(zip(ins.args, args)):  # f_read(file, buf, n, &got) also sets got
+                if i not in told and v.ptrs and a.type.inner is not None and a.type.inner.kind == "int" and not a.type.inner.const:
+                    for p in v.ptrs:
+                        t = e.type_at(p.loc)
+                        if t is not None and t.kind == "int":
+                            e.touch(p, st)
         if spec.weak:
             e.rules.weak(ins, spec.weak)
         e.rules.tag_length(ins, self.arg(args, spec.tag_len), self.arg(ins.args, spec.tag_len))
@@ -390,6 +401,9 @@ class Models:
         old = e.pointee(args[spec.ctx], st)
         out = Value(hashed=old.hashed | data.hashed, origin=old.origin | data.origin,
                     labels=old.labels | data.labels, trace=old.trace or data.trace)
+        if any("::" in p.loc[0] and p.loc[0].split("::")[0] not in {f.fn.name for f in e.stack}
+               for p in e.targets(args[spec.ctx])):
+            e.rules.kept_hash |= {o.site for o in data.hashed}
         self.fill(args[spec.ctx], out, st)
         return self.ret(ins, UNKNOWN, st)
 
@@ -478,8 +492,14 @@ class Models:
             v = e.pointee(args[i], st) if i < len(args) and (args[i].ptrs or args[i].region) else UNKNOWN
             data = join_values(data, v) if data is not UNKNOWN else v
         ids = data.taint | data.hashed
+        if not ids and not data.origin and spec.msg != "*" and not data.labels:
+            ids = self.origin((ins.pos, "checked"), "checked data", ins.pos)
+            for p in e.targets(args[spec.msg]):
+                if "::" in p.loc[0] and e.whole(p):
+                    was = e.content(p, st)
+                    st.put(p.loc, was.but(taint=ids, origin=ids, const=False, still=False, lo=None, hi=None, cases=()))
         if "WEAKHASH" in data.labels:
-            e.rules.weak(ins, "checks a hash with known collisions")
+            e.rules.weak(ins, "checks a hash with known collisions", ins.args[spec.msg] if spec.msg != "*" else None)
         if spec.result is None:
             return self.ret(ins, self.outcome(ins, ids, spec.ok, st, data), st)
         answer = show(ins.args[spec.result]).lstrip("&")
@@ -595,7 +615,9 @@ class Models:
         size = self.arg(args, spec.len)
         e.rules.length(ins, args[spec.out], ins.args[spec.out], size, ins.args[spec.len] if size else None, st)
         value = self.arg(args, spec.value) or number(0)
-        was_secret = "SECRET" in e.pointee(args[spec.out], st).labels
+        was = e.pointee(args[spec.out], st).labels
+        was_secret = "SECRET" in was or "PLAIN" in was and bool(
+            words(next(iter(ir.names_in(ins.args[spec.out])), "")) & {"seed", "mnemonic", "secret", "key"})
         v = Value(value.lo, value.hi, const=value.const, taint=value.taint,
                   labels=frozenset(["MEMSET"]) if was_secret else NONE,
                   trace=(Step(ins.pos, f"{show(ins.args[spec.out])} is filled with a fixed byte"),))
@@ -609,10 +631,11 @@ class Models:
         if size is not None:
             e.rules.length(ins, dst, ins.args[spec.out], size, ins.args[spec.len], st,
                            src=src, src_expr=ins.args[spec["in"]])
-        self.move(ins, ins.args[spec.out], dst, src, size, st)
+        self.move(ins, ins.args[spec.out], dst, src, size, st, ins.args[spec["in"]])
         return self.ret(ins, dst, st)
 
-    def move(self, ins, dst_expr, dst: Value, src: Value, size: Value | None, st: State) -> None:
+    def move(self, ins, dst_expr, dst: Value, src: Value, size: Value | None, st: State,
+             src_expr=None) -> None:
         e = self.engine
         to, frm = e.targets(dst), e.targets(src)
         if to and to[0].loc[0][0] == "@":
@@ -624,6 +647,8 @@ class Models:
                 e.copy_tree(to[0].loc, frm[0].loc, True, st)
                 return
         v = e.pointee(src, st) if frm else UNKNOWN
+        if not frm and src_expr is not None and words(next(iter(ir.names_in(src_expr)), "")) & IDENTITY:
+            v = Value(still=True)  # different in every device, but always the same in this one
         if len(frm) == 1 and frm[0].loc[0][0] == "@" and st.objs.get(frm[0].loc[0]):
             v = v.but(labels=v.labels | {"FROMFLASH"})
         if not self._same_scalar(to, frm) and not (v.const and v.exact is not None):
@@ -655,7 +680,9 @@ class Models:
     def do_sprint(self, spec, ins, args, st):
         e = self.engine
         if e.frame.final:
-            e.rules.formatted(ins, ins.args[spec.format], args[spec.format], st)
+            e.rules.formatted(ins, ins.args[spec.format], args[spec.format], st, last=spec.format + 1 == len(args))
+            for v in args[spec.format + 1:]:
+                e.rules.copied(ins, ins.args[spec.out], v)
             if spec.unbounded:
                 for v in args[spec.format + 1:]:
                     if v.ptrs:
@@ -692,7 +719,8 @@ class Models:
         i = spec.get("in")
         if i is None:
             ptrs = self.pointers(ins, writable=False)
-            i = ptrs[0] if ptrs else None
+            # publish(client, topic, data, len): the payload is the one with a length behind it
+            i = next((p for p in ptrs if p + 1 < len(args) and ins.args[p + 1].type.kind == "int"), ptrs[0] if ptrs else None)
         if i is None:
             for a, v in zip(ins.args, args):
                 e.rules.sending(ins, v, st)
@@ -707,8 +735,9 @@ class Models:
     def do_log(self, spec, ins, args, st):
         e = self.engine
         if e.frame.final:
-            if self.arg(args, spec.format) is not None:
-                e.rules.formatted(ins, ins.args[spec.format], args[spec.format], st)
+            at = spec.format if spec.format is not None else e.project.formats.get(ins.name)
+            if self.arg(args, at) is not None:
+                e.rules.formatted(ins, ins.args[at], args[at], st, last=at + 1 == len(args))
             for a, v in zip(ins.args, args):
                 e.rules.logging(ins, a, v, st)
         return self.ret(ins, UNKNOWN, st)

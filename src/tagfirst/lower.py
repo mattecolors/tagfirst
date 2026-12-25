@@ -223,6 +223,19 @@ class Lowerer:
                     moving = True
         for b in self.blocks:
             b.dead = sorted(plain - live[b.id])
+            after = set().union(*(live[s] for s in b.successors()))
+            tested = b.end.cond if isinstance(b.end, Branch) else b.end.value if isinstance(b.end, Switch) else None
+            for e in [tested] if tested is not None else []:
+                after |= {v.obj for v in ir.walk(e) if isinstance(v, Var)}
+            for ins in reversed(b.instrs):
+                target = ins.dst if isinstance(ins, (Assign, Call)) else None
+                if isinstance(target, Var) and target.obj in plain:
+                    if isinstance(ins, Assign) and target.obj not in after and target.name[0] != "$":
+                        self.fn.unread.add((ins.pos, target.obj))
+                    after.discard(target.obj)
+                for e in ir.exprs(ins):
+                    if e is not target:
+                        after |= {v.obj for v in ir.walk(e) if isinstance(v, Var)}
 
     @staticmethod
     def _read(e, reads: set, written: set, taken: set) -> None:
