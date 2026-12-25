@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import re
 import shutil
 import subprocess
 import tempfile
@@ -19,21 +18,19 @@ from pathlib import Path
 
 import score
 from score import ROOT
+from tagfirst.project import PARSER
 
 
 def functions(folder: Path) -> list[tuple[str, int, int, str]]:
-    """(file, first line, last line, name) for each function; bodies end at a `}` in column 0."""
+    """(file, first line, last line, name) for each function."""
     out = []
     for path in sorted(folder.rglob("*.c")):
-        name = path.relative_to(ROOT).as_posix()
-        start = None
-        for n, line in enumerate(path.read_text().splitlines(), 1):
-            m = re.match(r"(?!typedef|struct .*\{$|extern)\w[\w \*]*?\b(\w+)\(.*\{$", line)
-            if m:
-                start = (n, m.group(1))
-            elif line.startswith("}") and start:
-                out.append((name, start[0], n, start[1]))
-                start = None
+        for node in PARSER.parse(path.read_bytes()).root_node.children:
+            if node.type == "function_definition":
+                name = node.child_by_field_name("declarator")
+                while name.type != "identifier":
+                    name = name.child_by_field_name("declarator")
+                out.append((path.relative_to(ROOT).as_posix(), node.start_point[0] + 1, node.end_point[0] + 1, name.text.decode()))
     return out
 
 

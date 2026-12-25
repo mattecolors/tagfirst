@@ -60,8 +60,13 @@ def scan(paths: list[Path], root: Path, apis: list[Path] = (), exclude: list[str
             result.findings.append(f)
     result.findings.sort(key=triage_key)
     result.recognised = sorted({(kind, pos.file, pos.line, what) for (kind, pos), what in engine.recognised().items()})
-    result.warnings += [f"{file}: {n} places did not parse and were skipped"
-                        for file, n in project.parse_errors.items() if file.endswith(".c")]
+    broken = sorted(((n, file) for file, n in project.parse_errors.items() if file.endswith(".c")), reverse=True)
+    if len(broken) > 3:
+        places, (n, worst) = sum(n for n, _ in broken), broken[0]
+        result.warnings.append(f"{places} places in {len(broken)} files did not parse and were skipped, most in {worst} ({n})")
+    else:
+        result.warnings += [f"{file}: {n} place{'s' * (n > 1)} did not parse and {'were' if n > 1 else 'was'} skipped"
+                            for n, file in broken]
     return result
 
 
