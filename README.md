@@ -39,39 +39,51 @@ pip install -e '.[test]'
 pytest tests range/attacks
 ```
 
-Output is readable text by default, or `-f json`, `-f sarif` for GitHub code scanning, or `-f html` for a self-contained report with the source and the taint path drawn over it. `--since <commit>` shows only findings introduced since a revision, which is the mode to run during a competition against your own design. Inline suppression is `// tagfirst: ignore[rule-id] reason`, and `--baseline` hides a recorded set.
+Output is readable text by default, or `-f json`, `-f sarif` for GitHub code scanning, or `-f html` for a self-contained report with the source and the taint path drawn over it. `--since <commit>` shows only findings introduced since a revision, which is the mode to run during a competition against your own design. `--checked` lists everything it recognised and judged, including what was fine, so silence can be told apart from not having looked. Copies of known libraries inside the tree (wolfSSL, mbedTLS, CMSIS and others) are skipped and named in the summary; `--bundled` includes them. Inline suppression is `// tagfirst: ignore[rule-id] reason`, and `--baseline` hides a recorded set.
 
 ## What it checks
 
-Sixteen rules, each with a CWE number and a fix. Nonce and IV reuse (constant, zeroed, reset on boot, or the same nonce and key across two calls). Encryption without authentication, and plaintext used before the tag is checked. A signature or MAC result that is ignored, or checked after the flash write or the jump. Missing or bypassable rollback checks, and time-of-check-to-time-of-use between a verify and a boot. Hardcoded keys, weak key derivation, and non-constant-time comparison of secrets. Attacker-controlled lengths into copies, integer overflow and signed/unsigned confusion in length arithmetic. Secrets left in RAM or printed. Predictable randomness for security values.
+Nineteen rules, each with a CWE number and a fix. Nonce and IV reuse (constant, zeroed, reset on boot, or the same nonce and key across two calls). Encryption without authentication, and plaintext used before the tag is checked. A signature or MAC result that is ignored, or checked after the flash write or the jump. Missing or bypassable rollback checks, and time-of-check-to-time-of-use between a verify and a boot. Hardcoded keys, weak key derivation, and non-constant-time comparison of secrets. Attacker-controlled lengths into copies, integer overflow and signed/unsigned confusion in length arithmetic. Secrets left in RAM or printed. Predictable randomness for security values, and random generators whose failure goes unnoticed. Broken or weakened algorithms and modes, and tags cut too short. Text from outside used as a format string.
 
-It knows the common embedded crypto APIs: wolfCrypt, mbedTLS and PSA, TinyCrypt, BearSSL, Monocypher, and vendor HAL calls for the MAX78000 and MSPM0 parts used in MITRE's eCTF. That knowledge lives in `src/tagfirst/apis.toml`; a project adds its own functions in a `tagfirst.toml` at its root, with no code change. See CONTRIBUTING.md.
+It knows the common embedded crypto APIs: wolfCrypt, mbedTLS and PSA, TinyCrypt, BearSSL, Monocypher, libsodium, and vendor HAL calls, most fully for the MAX78000 and MSPM0 parts used in MITRE's eCTF. That knowledge lives in `src/tagfirst/apis.toml`; a project adds its own functions in a `tagfirst.toml` at its root, with no code change. See CONTRIBUTING.md.
 
 ## Results
 
-Numbers regenerate with `python eval/numbers.py`; each is listed with the command that produces it.
+**On firmware code it has never seen, expect it to find about a third of these bugs.** What it does report is usually right.
 
-There are three sets of labelled cases. A finding counts only if it names the right rule on the right line.
+That comes from four sets of test modules, each written like files from a dozen different firmware projects and labelled by a language model that had not seen the analyzer; no person has reviewed the labels. Each set was fingerprinted, run once against a frozen commit, and only afterwards used to improve the rules. The first run is the number that means something:
 
-| Cases | Bugs | Correct code | Precision | Recall |
+| Set | Bugs | Found on first run | Wrong | Found now |
 | --- | --- | --- | --- | --- |
-| `corpus/fresh`, first run | 21 | 12 | 0.95 | 0.86 |
-| `corpus/heldout`, first run | 23 | 12 | 0.85 | 0.74 |
-| `corpus/dev` | 65 | 55 | 1.00 | 1.00 |
+| `corpus/blind` | 60 | 24 | 6 | 59 |
+| `corpus/blind2` | 57 | 27 | 8 | 48 |
+| `corpus/blind3` | 57 | 22 | 4 | 55 |
+| `corpus/blind4` | 38 | 12 | 3 | the first run was this version |
 
-The dev set was used while writing the rules, so it only shows that nothing has regressed. The heldout set was written after the rules were first finished (commit `38bd1e6`), but the analyzer was changed after its first run and now scores 1.00 and 0.83 on it, so it no longer counts as unseen. The fresh set was written and committed after that last change and has been run against it without further tuning. All three were written for this project and are small, so read them as a rough guide.
+A bug counts as found when the right rule fires in the right function. "Found now" shows what tuning on a set does, and says nothing about new code. The gap between those two columns is the honest measure of how much is left to do: most misses are functions and wrappers it has no description for, which is what `tagfirst.toml` is for.
 
-The three misses in the fresh set: a `static const` nonce with no initializer, which C sets to zero; an image written to flash with no signature check when it arrives through a shared global struct; and an unsigned subtraction reported at the line that uses the result instead of the line that wraps, which also accounts for the one false positive.
+Other tools on the same four sets (`eval/compare.py`), counted generously, where any remark inside a buggy function is a hit:
+
+| Tool | Buggy functions flagged | Correct functions flagged |
+| --- | --- | --- |
+| [0xdea](https://github.com/0xdea/semgrep-rules) semgrep rules for C | 103 of 210 | 86 of 174 |
+| cppcheck | 1 of 210 | 1 of 174 |
+| tagfirst 0.2.0, on `corpus/blind4` only | 12 of 37 | 2 of 38 |
+| tagfirst 0.1.0, on `corpus/blind4` only | 5 of 37 | 1 of 38 |
+
+The semgrep rules flag more of the buggy functions, and flag correct ones just as often; they are meant as pointers for a person reading the code. cppcheck looks for other things, such as uninitialized reads and array bounds with constant indices, which tagfirst does not check.
+
+The older sets in `corpus/dev`, `corpus/heldout` and `corpus/fresh` were written for this project and are now regression tests. `python eval/numbers.py` prints the current scores with the command behind each.
 
 On the practice bootloader, all 17 planted bugs are found with no false positive, and the fixed variant comes back clean (`eval/score.py --range`). Fourteen of the seventeen have a test that builds the target and sets the bug off on the host (`pytest range/attacks`): a tampered image boots on the weak bootloader and is refused by the fixed one, AddressSanitizer catches the overflows, two telemetry messages from separate boots reuse a keystream. The MAC comparison leak is shown in the simulator's cycle count, not on real hardware. The bootloader and its bugs were written alongside the analyzer, so finding all 17 is a regression test and not evidence about other people's code.
 
-On real public code it was run over MCUboot, wolfBoot, the Crazyflie drone firmware, and the Trezor firmware, treated as untrusted data and never built. Speed is around 1,200 to 3,700 lines per second on one core. All 48 findings from public eCTF designs were read and judged one at a time by a language model; no person has checked those verdicts. Of the 22 in a design's own firmware, 10 point at something worth changing, 2 are true but harmless, and 10 are wrong. Counting vendored libraries and test code it is 10, 17 and 21. The wrong ones are mostly `secret-not-wiped` on buffers that do not hold secrets and `verify-ignored` on wrapper macros the parser could not see through. Full counts in `eval/triage.py`.
+On real public code it was run over MCUboot, wolfBoot, the Crazyflie drone firmware, and the Trezor firmware, treated as untrusted data and never built. It reads roughly 2,700 to 6,600 lines per second on one core: 8 seconds for MCUboot's 53,000 lines, 31 for Crazyflie's 144,000. wolfBoot gets many `unverified-image` findings, because it copies an image first and checks it at the next boot, which tagfirst cannot see from one run of the code.
 
-Compared with cppcheck and semgrep on the same corpus (`eval/compare.py`): cppcheck's default checks and semgrep's registry C rules find none of these bugs, because they are about data flow and crypto usage rather than local patterns. The [0xdea](https://github.com/0xdea/semgrep-rules) semgrep rules for C flag 34 of the 106 buggy functions and 24 of the 79 correct ones. That count is generous to every tool: any remark inside a buggy function is a hit. cppcheck is better than tagfirst at the things it is built for, such as uninitialized reads and array bounds with constant indices, which tagfirst does not check.
+For 0.1.0, all 48 findings from public eCTF designs were read and judged one at a time by a language model; no person has checked those verdicts. Of the 22 in a design's own firmware, 10 pointed at something worth changing, 2 were true but harmless, and 10 were wrong (`eval/triage.py`). The findings of 0.2.0 have not been judged again this way.
 
 ## Limits
 
-Firmware rarely preprocesses cleanly, so tagfirst does not preprocess: it parses each file as written and resolves names across the tree. A macro it cannot expand is a blind spot, which is where most of the wrong `verify-ignored` results come from. It does not reason about two lengths at once, so an offset and a length each bounded on its own but not together is missed. It does not follow a value through a `void *` that is cast back to an unrelated type, through hand-rolled assembly, or through a function pointer whose targets it cannot enumerate. Loops are analyzed by widening, so a bound that depends on an exact iteration count is approximate. It assumes a 32-bit target. It finds the classes of bug listed above and nothing else: it is not a memory-safety checker and will not catch a use-after-free.
+Firmware rarely preprocesses cleanly, so tagfirst does not preprocess: it parses each file as written and resolves names across the tree. A macro it cannot expand is a blind spot, which is where most of the wrong `verify-ignored` results come from. It checks an offset and a length against a buffer together only in simple cases. It does not follow a value through a `void *` that is cast back to an unrelated type, through hand-rolled assembly, or through a function pointer whose targets it cannot enumerate. Loops are analyzed by widening, so a bound that depends on an exact iteration count is approximate. It assumes a 32-bit target. It finds the classes of bug listed above and nothing else: it is not a memory-safety checker and will not catch a use-after-free.
 
 The three planted bugs without a one-input confirmation are the ones that need an argument rather than a crash: the image key reuses a nonce, a four-digit PIN is run through one hash, and a `memset` that the compiler may delete. The harness demonstrates each structurally but not as a single failing input.
 

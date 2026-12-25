@@ -46,6 +46,11 @@ def main():
          "python eval/score.py corpus/fresh")
     line("  precision / recall", f"{p:.2f} / {r:.2f}", "")
 
+    for n in ("blind", "blind2", "blind3", "blind4"):
+        out = subprocess.run([sys.executable, "eval/score.py", f"corpus/{n}"], cwd=ROOT, capture_output=True, text=True).stdout
+        now = next(ln for ln in out.splitlines() if ln.startswith("counting by function")).split(":", 1)[1].strip()
+        line(f"{n} (first runs are in the README)", now, f"python eval/score.py corpus/{n}")
+
     rng = score.compare(score.range_labels(), score.scan_range("vulnerable"))["total"]
     line("practice range vs answer key", f"{rng['tp']}/{rng['tp'] + rng['fn']} bugs, {rng['fp']} fp",
          "python eval/score.py --range")
