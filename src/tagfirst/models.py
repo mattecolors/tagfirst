@@ -23,6 +23,9 @@ SEEN_INSTEAD = {
 }
 
 
+DECRYPTING = frozenset(("decrypt", "dec", "decipher", "unseal", "decode"))
+
+
 class Models:
     def __init__(self, engine):
         self.engine = engine
@@ -84,6 +87,9 @@ class Models:
         for v in args:
             if spec.kind not in ("log", "pass"):
                 e.consumed |= v.checks
+        if spec.weak:
+            e.rules.weak(ins, spec.weak)
+        e.rules.tag_length(ins, self.arg(args, spec.tag_len))
         return getattr(self, "do_" + spec.kind)(spec, ins, args, st)
 
     def fill_in(self, guess: Spec, summary, ins: Call, args: list[Value], st: State) -> State | None:
@@ -226,6 +232,8 @@ class Models:
                 st.put((*p.loc, *path), cell.but(used=cell.used | {(ins.pos, who)}))
 
     def do_set_key(self, spec, ins, args, st):
+        if spec.key is None and self._around() & DECRYPTING:
+            return self.ret(ins, UNKNOWN, st)  # the nonce is whatever the other side chose
         self._nonce_and_key(spec, ins, args, st, encrypting=False)
         if spec.key is not None and spec.ctx is not None:
             self.fill(args[spec.ctx], Value(labels=frozenset(["KEYED"])), st)
@@ -254,23 +262,27 @@ class Models:
             st.put(loc, UNKNOWN)
 
     def do_encrypt(self, spec, ins, args, st):
+        self.engine.rules.saw("encryption", ins.pos, f"{ins.name}()")
         self._nonce_and_key(spec, ins, args, st, encrypting=True)
         self._nonce_in_context(spec, ins, args, st)
         self._output_length(spec, ins, args, st)
         ids = self.origin((ins.pos, "ciphertext"), "encryption", ins.pos)
-        labels = NONE if spec.aead else frozenset(["CIPHER"])
+        labels = NONE if spec.aead or spec.tagged else frozenset(["CIPHER"])
         note = (Step(ins.pos, f"encrypted by {ins.name}() with no tag"),)
         self.fill(args[spec.out], Value(origin=ids, labels=labels, trace=note), st)
         return self.ret(ins, UNKNOWN, st)
 
     def do_decrypt(self, spec, ins, args, st):
         e = self.engine
+        e.rules.saw("decryption", ins.pos, f"{ins.name}()")
         self._nonce_and_key(spec, ins, args, st, encrypting=False)
         self._output_length(spec, ins, args, st)
         data = e.pointee(args[spec["in"]], st)
         out = Value(taint=data.taint, origin=data.origin, hashed=NONE, labels=frozenset(["PLAIN"]),
                     trace=data.trace).add_step(ins.pos, f"decrypted by {ins.name}()")
         self.fill(args[spec.out], out, st)
+        if spec.tagged:
+            self._tag_later(spec, ins, args, data, st)
         if not spec.aead:
             return self.ret(ins, UNKNOWN, st)
         ids = data.taint
@@ -279,12 +291,27 @@ class Models:
             ids = ids | e.pointee(aad, st).taint
         return self.ret(ins, self.outcome(ins, ids, spec.ok, st, data), st)
 
+    def _tag_later(self, spec, ins, args, data: Value, st: State) -> None:
+        """Streaming AEAD: the tag is checked by another call, through the context or by hand."""
+        if spec.ctx is not None:
+            old = self.engine.pointee(args[spec.ctx], st)
+            self.fill(args[spec.ctx], old.but(hashed=old.hashed | data.taint | data.hashed, cases=()), st)
+        if spec.tag is not None:
+            self.fill(args[spec.tag], Value(hashed=data.taint | data.hashed, labels=frozenset(["MAC"]), trace=(
+                Step(ins.pos, f"tag computed by {ins.name}()"),)), st)
+
+    def _around(self) -> frozenset:
+        return frozenset().union(*(words(f.fn.name) for f in self.engine.stack))
+
     def do_stream(self, spec, ins, args, st):
         """CTR encrypts and decrypts with the same call. Go by the names around it first,
         then by the data: what came from outside or from storage is being decrypted."""
         data = self.engine.pointee(args[spec["in"]], st)
-        around = frozenset().union(*(words(f.fn.name) for f in self.engine.stack))
-        if around & {"decrypt", "dec", "decipher", "unseal", "decode"}:
+        which = self.arg(args, spec.encrypts)
+        if which is not None and which.exact is not None:
+            return (self.do_encrypt if which.exact else self.do_decrypt)(spec, ins, args, st)
+        around = self._around()
+        if around & DECRYPTING:
             decrypting = True
         elif around & ({"encrypt", "enc", "seal"} | self.engine.apis.names["sends"]):
             decrypting = False
@@ -308,7 +335,10 @@ class Models:
 
     def do_hash(self, spec, ins, args, st):
         data = self._absorb(self.engine.pointee(args[spec["in"]], st))
-        self.fill(args[spec.out], self._digest(data, ins), st)
+        digest = self._digest(data, ins)
+        if spec.collides:
+            digest = digest.but(labels=digest.labels | {"WEAKHASH"})
+        self.fill(args[spec.out], digest, st)
         return self.ret(ins, UNKNOWN, st)
 
     def do_hash_update(self, spec, ins, args, st):
@@ -321,8 +351,10 @@ class Models:
         return self.ret(ins, UNKNOWN, st)
 
     def do_hash_final(self, spec, ins, args, st):
-        ctx = self.engine.pointee(args[spec.ctx], st)
-        self.fill(args[spec.out], self._digest(ctx, ins), st)
+        digest = self._digest(self.engine.pointee(args[spec.ctx], st), ins)
+        if spec.collides:
+            digest = digest.but(labels=digest.labels | {"WEAKHASH"})
+        self.fill(args[spec.out], digest, st)
         self.fill(args[spec.ctx], UNKNOWN, st)
         return self.ret(ins, UNKNOWN, st)
 
@@ -386,6 +418,7 @@ class Models:
 
     def do_verify(self, spec, ins, args, st):
         e = self.engine
+        e.rules.saw("check", ins.pos, f"{ins.name}()")
         self._nonce_and_key(Spec(key=spec.key), ins, args, st, encrypting=False)
         which = range(len(args)) if spec.msg == "*" else [spec.msg]
         data = UNKNOWN
@@ -407,7 +440,12 @@ class Models:
         for mine, other in ((a, b), (b, a)):
             if "MAC" in mine.labels or ("HASH" in mine.labels and not other.taint):
                 ids = ids | mine.hashed
+        if "WEAKHASH" in a.labels | b.labels and ids:
+            e.rules.weak(ins, "decides on a hash with known collisions")
+        if "MAC" in a.labels | b.labels:
+            e.rules.tag_length(ins, self.arg(args, spec.len))
         if ids or "MAC" in a.labels | b.labels:
+            e.rules.saw("check", ins.pos, f"{ins.name}() on a computed tag or digest")
             data = a if a.hashed else b
             return self.ret(ins, self.outcome(ins, ids, spec.get("ok", 0), st, data), st)
         return self.ret(ins, UNKNOWN, st)
@@ -435,9 +473,13 @@ class Models:
             return self.ret(ins, UNKNOWN if outs else v, st)
         return run
 
-    @property
-    def do_rng(self):
-        return self._produce("RNG", "random bytes from {}()")
+    def do_rng(self, spec, ins, args, st):
+        self.engine.rules.saw("random", ins.pos, f"{ins.name}()")
+        after = self._produce("RNG", "random bytes from {}()")(spec, ins, args, st)
+        if spec.can_fail:
+            self.engine.rng_calls[ins.pos] = ins.name
+            return self.ret(ins, Value(checks=frozenset([ins.pos])), after)
+        return after
 
     @property
     def do_weak_rng(self):
@@ -516,6 +558,22 @@ class Models:
         self.move(ins, ins.args[spec.out], args[spec.out], args[spec["in"]], None, st)
         return self.ret(ins, args[spec.out], st)
 
+    def do_sprint(self, spec, ins, args, st):
+        e = self.engine
+        if e.frame.final:
+            e.rules.formatted(ins, ins.args[spec.format], args[spec.format], st)
+            if spec.unbounded:
+                for v in args[spec.format + 1:]:
+                    if v.ptrs:
+                        e.rules.string_copy(ins, args[spec.out], v, e.pointee(v, st))
+        return e.unknown_call(ins, args, st)
+
+    def do_parse(self, spec, ins, args, st):
+        """A number read out of text is as trustworthy as the text."""
+        text = self.engine.pointee(args[spec["in"]], st)
+        v = Value(taint=text.taint, origin=text.origin, trace=text.trace).add_step(ins.pos, f"parsed by {ins.name}()")
+        return self.ret(ins, v, st)
+
     def do_strlen(self, spec, ins, args, st):
         src = self.engine.pointee(args[spec["in"]], st)
         room = [self.engine.whole(p) for p in self.engine.targets(args[spec["in"]])]
@@ -553,6 +611,8 @@ class Models:
     def do_log(self, spec, ins, args, st):
         e = self.engine
         if e.frame.final:
+            if self.arg(args, spec.format) is not None:
+                e.rules.formatted(ins, ins.args[spec.format], args[spec.format], st)
             for a, v in zip(ins.args, args):
                 e.rules.logging(ins, a, v, st)
         return self.ret(ins, UNKNOWN, st)

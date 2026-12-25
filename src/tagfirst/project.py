@@ -83,8 +83,26 @@ def _blank_noise(data: bytes) -> bytes:
     return ATTRIBUTE.sub(attribute, NOISE.sub(sub, data))
 
 
+# Libraries that projects carry a copy of. What their public functions do is in
+# apis.toml, so their own source has nothing to add except time and other people's
+# findings. Headers are still read, for the types, macros and sizes.
+LIBRARIES = re.compile(r"(wolfssl|wolfcrypt|mbedtls|tf-psa-crypto|tinycrypt|bearssl|monocypher|libsodium|micro-?ecc|"
+                       r"libtomcrypt|tweetnacl|cmsis|tivaware|freertos|freertos-kernel|lwip|stm32\w+_hal_driver)"
+                       r"([-_. ]?v?\d[\w.\-]*|-(?:master|main|stable))?", re.I)
+
+
+def _library(path: Path) -> str | None:
+    """The library a file belongs to, going by the folders between it and what was asked for."""
+    for part in (*path.parts[:-1], path.stem):
+        m = LIBRARIES.fullmatch(part)
+        if m:
+            return m.group(1)
+    return None
+
+
 class Project:
-    def __init__(self, paths: list[Path], exclude: list[str] = (), root: Path | None = None):
+    def __init__(self, paths: list[Path], exclude: list[str] = (), root: Path | None = None,
+                 bundled: bool = True):
         self.root = (root or Path.cwd()).resolve()
         self.layout = Layout()
         self.macros: dict[str, list[Macro]] = {}
@@ -95,6 +113,9 @@ class Project:
         self.lines: dict[str, list[str]] = {}
         self.line_count = 0
         self.parse_errors: dict[str, int] = {}
+        self.left_out: dict[str, int] = {}  # source files skipped, by library
+        self._bundled = bundled
+        self._types_only: set[str] = set()  # headers of those libraries
         self._anon = 0
         self._trees = []
         for path in self._collect(paths, exclude):
@@ -109,6 +130,12 @@ class Project:
             for q in candidates:
                 rel = self.relative(q)
                 if any(fnmatch.fnmatch(rel, pat) or fnmatch.fnmatch("/" + rel, pat) for pat in exclude):
+                    continue
+                library = None if self._bundled or p == q else _library(q.relative_to(p))
+                if library and q.suffix == ".h":
+                    self._types_only.add(rel)
+                elif library:
+                    self.left_out[library] = self.left_out.get(library, 0) + 1
                     continue
                 found.append(q)
         # Headers first, so that types and macros exist before the code that uses them.
@@ -140,6 +167,8 @@ class Project:
                 self.parse_errors[file] = self.parse_errors.get(file, 0) + 1
             if kind in ("preproc_def", "preproc_function_def"):
                 self._add_macro(child, file)
+            elif kind in ("function_definition", "declaration") and file in self._types_only:
+                continue
             elif kind == "function_definition":
                 self._add_function(child, file)
             elif kind == "type_definition":

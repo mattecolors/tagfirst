@@ -98,6 +98,15 @@ class Layout:
             return max([self.align(ft) for _, ft in s.fields] or [1])
         return min(self.size(t) or 1, 8)
 
+    def holds_bytes(self, t: CType, depth: int = 0) -> bool:
+        """False for a struct made only of pointers and single numbers."""
+        if t.kind == "array":
+            return t.inner.kind != "ptr"
+        if t.kind != "struct":
+            return False
+        s = self.structs.get(t.tag)
+        return s is None or not s.fields or depth > 4 or any(self.holds_bytes(ft, depth + 1) for _, ft in s.fields)
+
     def size(self, t: CType) -> int | None:
         if t.kind in ("int", "float"):
             return t.bits // 8

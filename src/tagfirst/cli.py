@@ -22,11 +22,15 @@ def parser() -> argparse.ArgumentParser:
     ap.add_argument("--apis", type=Path, action="append", default=[], metavar="TOML",
                     help="extra descriptions of functions, in the format of apis.toml")
     ap.add_argument("--exclude", action="append", default=[], metavar="GLOB", help="skip matching paths, e.g. '*/lib/*'")
+    ap.add_argument("--bundled", action="store_true",
+                    help="also analyse copies of known libraries (wolfSSL, mbedTLS, CMSIS, ...) found inside the folder")
     ap.add_argument("--rule", action="append", default=[], choices=sorted(RULES), help="report only this rule")
     ap.add_argument("--min-severity", choices=tuple(SEVERITY_ORDER), default="low")
     ap.add_argument("--since", metavar="REV", help="show only findings that were not there at this git revision")
     ap.add_argument("--baseline", type=Path, help="leave out findings recorded in this file")
     ap.add_argument("--write-baseline", type=Path, metavar="FILE", help="record the current findings and exit")
+    ap.add_argument("--checked", action="store_true",
+                    help="list what was recognised and judged, including everything that was fine")
     ap.add_argument("--list-rules", action="store_true")
     ap.add_argument("--version", action="version", version=f"tagfirst {__version__}")
     return ap
@@ -51,14 +55,14 @@ def main(argv: list[str] | None = None) -> int:
 
 def run(args) -> int:
     root = args.root.resolve()
-    result = scan.scan(args.paths, root, args.apis, args.exclude)
+    result = scan.scan(args.paths, root, args.apis, args.exclude, args.bundled)
     if args.write_baseline:
         scan.write_baseline(result, args.write_baseline)
         print(f"recorded {len(result.findings)} findings in {args.write_baseline}")
         return 0
     known = scan.read_baseline(args.baseline) if args.baseline else set()
     if args.since:
-        known |= scan.known_at(args.since, args.paths, root, args.apis, args.exclude)
+        known |= scan.known_at(args.since, args.paths, root, args.apis, args.exclude, args.bundled)
     if known:
         scan.drop_known(result, known)
     limit = SEVERITY_ORDER[args.min_severity]
@@ -67,7 +71,9 @@ def run(args) -> int:
     for w in result.warnings:
         print(f"tagfirst: {w}", file=sys.stderr)
 
-    if args.format == "html":
+    if args.checked:
+        text = report.checked(result)
+    elif args.format == "html":
         from .html import to_html
         text = to_html(result, root.name)
     elif args.format == "text":

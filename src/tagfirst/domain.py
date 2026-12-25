@@ -11,8 +11,9 @@ path. Testing the variable later brings those facts back. That is how
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from functools import lru_cache
 
-from .ir import Pos
+from .ir import Pos, hash_once
 
 Loc = tuple  # (object, field, field, ...)
 
@@ -27,12 +28,14 @@ class Step:
     note: str
 
 
+@hash_once
 @dataclass(frozen=True)
 class Ptr:
     loc: Loc
     off: int | None = 0
 
 
+@hash_once
 @dataclass(frozen=True)
 class Origin:
     """Identifies bytes that arrived from outside at one point in the program.
@@ -63,6 +66,7 @@ class Origin:
         return True
 
 
+@hash_once
 @dataclass(frozen=True)
 class Case:
     lo: int | None
@@ -106,6 +110,7 @@ class Value:
         d = v.__dict__
         d.update(self.__dict__)
         d.pop("_hash", None)
+        d.pop("_sites", None)
         d.update(changes)
         return v
 
@@ -120,6 +125,21 @@ class Value:
         if len(self.trace) >= 12:
             return self
         return self.but(trace=self.trace + (Step(pos, note),))
+
+    @property
+    def sites(self) -> frozenset:
+        """Every place outside bytes were read that this value mentions."""
+        found = self.__dict__.get("_sites")
+        if found is None:
+            if not (self.taint or self.origin or self.hashed or self.cases):
+                return NONE
+            found = {o.site for group in (self.taint, self.origin, self.hashed) for o in group}
+            for c in self.cases:
+                for where, new, old in c.facts:
+                    found |= new.sites | old.sites
+                    found.update(x.site for x in where if isinstance(x, Origin))
+            found = self.__dict__["_sites"] = frozenset(found)
+        return found
 
     @property
     def exact(self) -> int | None:
@@ -146,15 +166,23 @@ def join_values(a: Value, b: Value) -> Value:
     if a is b or a == b:
         return a
     # Keep the history of whichever side says more: outside data, then anything not constant.
-    source = max(a, b, key=lambda v: (bool(v.taint), bool(v.trace), not v.const))
-    return Value(
+    says_a = (bool(a.taint), bool(a.trace), not a.const)
+    says_b = (bool(b.taint), bool(b.trace), not b.const)
+    source = a if says_a >= says_b else b
+    v = object.__new__(Value)  # built by hand for the same reason as in but()
+    v.__dict__.update(
         lo=low(a.lo, b.lo), hi=high(a.hi, b.hi),
         capped=(a.capped or not a.taint) and (b.capped or not b.taint),
-        taint=a.taint | b.taint, origin=a.origin | b.origin, hashed=a.hashed | b.hashed,
-        labels=a.labels | b.labels, const=a.const and b.const, ptrs=a.ptrs | b.ptrs,
+        taint=both(a.taint, b.taint), origin=both(a.origin, b.origin), hashed=both(a.hashed, b.hashed),
+        labels=both(a.labels, b.labels), const=a.const and b.const, ptrs=both(a.ptrs, b.ptrs),
         region=a.region if a.region == b.region or b.region is None else b.region if a.region is None else None,
-        used=a.used | b.used, checks=a.checks | b.checks,
+        used=both(a.used, b.used), checks=both(a.checks, b.checks), cases=(),
         lit=a.lit if a.lit == b.lit else None, trace=source.trace)
+    return v
+
+
+def both(a: frozenset, b: frozenset) -> frozenset:
+    return a if a is b or not b else a | b if a else b
 
 
 class State:
@@ -242,40 +270,53 @@ def join_states(a: State | None, b: State | None, keep_cases: bool = True) -> St
         return a
     out = dict(a.objs)
     differ: list[tuple[Loc, Value, Value]] = []
-    for obj in a.objs.keys() | b.objs.keys():
-        ca, cb = a.objs.get(obj), b.objs.get(obj)
-        if ca is cb:
-            continue
+    empty: dict = {}
+    changed = False
+    for obj in [o for o, cells in a.objs.items() if b.objs.get(o) is not cells] + [o for o in b.objs if o not in a.objs]:
+        ca, cb = a.objs.get(obj, empty), b.objs.get(obj, empty)
         cells = {}
-        for path in (ca or {}).keys() | (cb or {}).keys():
-            loc = (obj, *path)
-            va = ca.get(path) if ca else None
-            vb = cb.get(path) if cb else None
+        moved = obj not in a.objs
+        for path in ca if len(ca) == len(cb) and ca.keys() == cb.keys() else ca.keys() | cb.keys():
+            va, vb = ca.get(path), cb.get(path)
+            if va is vb:
+                cells[path] = va
+                continue
             if va is None:
-                va = _missing(a, loc, vb)
+                va = _missing(a, (obj, *path), vb)
+                moved = True
             elif vb is None:
-                vb = _missing(b, loc, va)
+                vb = _missing(b, (obj, *path), va)
             if va == vb:
                 cells[path] = va
             else:
                 cells[path] = join_values(va, vb)
-                if obj not in ("!le", "!trip"):
-                    differ.append((loc, va, vb))
-        out[obj] = cells
+                moved = True
+                if obj not in ("!le", "!trip", "!sum"):
+                    differ.append(((obj, *path), va, vb))
+        if moved:  # otherwise keep the old dict, so the next join sees at a glance that nothing changed
+            out[obj] = cells
+            changed = True
+    if not changed:
+        return a
     joined = State(out)
     if keep_cases and differ:
         _split_cases(joined, differ)
     return joined
 
 
+_order = lru_cache(maxsize=1 << 16)(repr)  # a fixed order for locations; sorting is not worth a real one
+
+
 def _split_cases(joined: State, differ) -> None:
-    differ.sort(key=lambda d: repr(d[0]))
+    split_on = [d for d in differ if not is_fact(d[0][0]) and _separable(d[1], d[2])]
+    if not split_on:
+        return
+    differ.sort(key=lambda d: _order(d[0]))
+    split_on.sort(key=lambda d: _order(d[0]))
     base_a = {loc: va.bare() for loc, va, _ in differ}
     base_b = {loc: vb.bare() for loc, _, vb in differ}
     found = []
-    for loc, va, vb in differ:
-        if is_fact(loc[0]) or not _separable(va, vb):
-            continue
+    for loc, va, vb in split_on:
         split: dict[tuple, dict] = {}
         for value, base in ((va, base_a), (vb, base_b)):
             for case in value.cases or (Case(value.lo, value.hi),):
@@ -290,10 +331,12 @@ def _split_cases(joined: State, differ) -> None:
                     continue
                 merged = split[key]
                 for where in list(merged):
-                    if where in facts:
-                        merged[where] = join_values(merged[where], facts[where])
-                    else:
+                    if where not in facts:
                         del merged[where]
+                    elif merged[where] is base_a.get(where) and facts[where] is base_b.get(where):
+                        merged[where] = joined.objs[where[0]][where[1:]]  # that join has been done
+                    else:
+                        merged[where] = join_values(merged[where], facts[where])
         if len(split) > MAX_CASES or len(split) < 2:
             continue
         cases = []
@@ -303,9 +346,9 @@ def _split_cases(joined: State, differ) -> None:
                 now = joined.get(where)
                 if now is None:
                     now = ABSENT_FACT if is_fact(where[0]) else UNKNOWN
-                if now != value:
+                if now is not value and now != value:
                     kept.append((where, value, now))
-            cases.append(Case(lo, hi, tuple(sorted(kept, key=lambda f: repr(f[0])))))
+            cases.append(Case(lo, hi, tuple(sorted(kept, key=lambda f: _order(f[0])))))
         found.append((loc, tuple(sorted(cases, key=lambda c: (c.lo is None, c.lo, c.hi is None, c.hi)))))
     for loc, cases in found:
         joined.put(loc, joined.get(loc).but(cases=cases))

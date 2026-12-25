@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import math
 from collections import Counter
+import re
 from dataclasses import dataclass, field
 
 from . import ir
+from .apis import words
 from .domain import NONE, State, Step, Value, number
 from .ir import Assign, Bin, Call, Cast, Const, Deref, Expr, Pos, Str, show
 from .lower import COMPARE, OPAQUE
@@ -71,9 +73,22 @@ RULES = {r.id: r for r in [
     Rule("weak-rng", 338, "high", "Security value comes from a predictable generator",
          "rand() and clock values can be reproduced by anyone who knows roughly when the device booted.",
          "Use the chip's TRNG, or a DRBG seeded from it."),
+    Rule("rng-ignored", 252, "medium", "Failure of the random generator goes unnoticed",
+         "Hardware generators fail: the clock is off, the health test trips. The buffer then keeps whatever was in it, often zeros, and is used as if it were random.",
+         "Test the return code and stop if it reports failure."),
+    Rule("weak-crypto", 327, "medium", "Broken or weakened cryptography",
+         "The algorithm, or the way it is used here, no longer gives the protection the rest of the design relies on.",
+         "Use AES-GCM, AES-CCM or ChaCha20-Poly1305 for data, SHA-256 or better for hashes, and keep tags at 12 bytes or more."),
+    Rule("format-string", 134, "high", "Outside data is used as a format string",
+         "A % in the message makes the function read arguments that were never passed, and %n writes to memory.",
+         "Pass a fixed format and give the data as an argument: printf(\"%s\", text)."),
 ]}
 SEVERITY_ORDER = {"high": 0, "medium": 1, "low": 2}
 MIN_ITERATIONS = 10_000
+TEST_CODE = re.compile(r"(^|[/_\-])(tests?|unittests?|testing|fuzz)([/_.\-]|$)", re.I)
+PASSWORD = frozenset(("password", "passwd", "passphrase", "passcode", "pwd", "pin"))
+MIN_TAG = 8
+ACTS = {"flash_write", "boot", "send", "log"}
 
 
 @dataclass
@@ -103,6 +118,7 @@ class Rules:
         self.either_way: dict[Pos, tuple] = {}
         self.key_sinks: set[str] = set()
         self.verified_later: set[Pos] = set()
+        self.seen: dict[tuple[str, Pos], str] = {}
 
     # Reporting
 
@@ -116,6 +132,11 @@ class Rules:
             steps.append(Step(pos, note))
         frame.findings.append(Finding(rule, pos, frame.fn.name, message, steps, cwe or RULES[rule].cwe,
                                       extra, frozenset(o.site[-1] for o in data)))
+
+    def saw(self, kind: str, pos: Pos, what: str) -> None:
+        """Remember that something worth judging was recognised here, whatever the verdict."""
+        if self.e.frame.final:
+            self.seen.setdefault((kind, pos), what)
 
     @staticmethod
     def _from_outside(v: Value) -> bool:
@@ -200,9 +221,10 @@ class Rules:
         if apis.region_is("staging", region):
             return
         fn_words = {"update", "firmware", "image", "install", "fw", "app"}
-        from .apis import words
         installs = apis.region_is("boot", region) or (region == "?" and bool(words(self.e.frame.fn.name) & fn_words))
         where = "flash" if region == "?" else region
+        if installs and self._from_outside(data):
+            self.saw("install", ins.pos, f"{where} is programmed by {ins.name}()")
         if data.taint:
             if installs or "PLAIN" in data.labels:
                 st.put(("!flashed", ins.pos), Value(1, 1, taint=data.taint, region=where, trace=(
@@ -229,6 +251,8 @@ class Rules:
         image = self.e.pointee(target, st)
         if image is target:
             return
+        if self._from_outside(image):
+            self.saw("install", ins.pos, f"an image is started by {ins.name}()")
         if target.region and st.objs.get("@" + target.region) and self.e.apis.region_is("boot", target.region):
             return  # judged when it was programmed
         if image.taint:
@@ -282,10 +306,18 @@ class Rules:
                 self.report("length-overflow", end.pos, f"{show(mine)} can wrap past 2^32 and pass this check", v,
                             f"compared here: {show(c)}", check="length", data=v.taint)
 
-    def returned(self, fn: ir.Function, ins: Call, ret: Value) -> Value:
+    def returned(self, fn: ir.Function, ins: Call, ret: Value, kinds: set = frozenset()) -> Value:
         """A project function that reports whether a check passed is itself a check."""
         def clears(case):
             return any(w[0] == "!clean" and n.lo == 1 for w, n, _ in case.facts)
+        passed_on = frozenset(ret.checks & self.e.rng_calls.keys())
+        self.e.consumed |= passed_on
+        ret = ret.but(checks=ret.checks - passed_on)
+        if kinds & ACTS:
+            # It installed, booted, answered or logged by itself, so it already dealt with a
+            # failed check. Its caller may ignore the status it passes on.
+            self.e.consumed |= ret.checks
+            return ret.but(checks=NONE)
         known = {clears(c) for c in ret.cases}
         if len(known) == 2 or ret.checks:
             ids = frozenset(w[1] for c in ret.cases for w, n, _ in c.facts if w[0] == "!clean")
@@ -316,6 +348,11 @@ class Rules:
                     continue
                 if apis.secret_name(name) or apis.mac_name(name):
                     reason = name
+        elif literal and (a.taint or b.taint):
+            text, other = (ea, eb) if isinstance(ea, Str) else (eb, ea)
+            if PASSWORD & words(next(iter(ir.names_in(other)), "")) or (
+                    PASSWORD & words(self.e.frame.fn.name) and len(text.text) >= 8):
+                reason = "a password"
         if reason:
             self.report("timing-compare", ins.pos, f"{ins.name}() on {reason} stops at the first mismatch",
                         a if a.trace else b, f"{ins.name}({show(ea)}, {show(eb)})")
@@ -346,8 +383,8 @@ class Rules:
                 continue
             name = obj[len(local):].split("#")[0]
             pos = self.e.declared.get(obj)
-            if pos is None:
-                continue
+            if pos is None or not self.e.layout.holds_bytes(t):
+                continue  # a struct of pointers and sizes has no key bytes in it
             for v in cells.values():
                 if "SECRET" in v.labels and not v.const and not v.labels & {"UID", "TIME"}:
                     self.report("secret-not-wiped", pos, f"{name} still holds key material when {frame.fn.name}() returns",
@@ -365,7 +402,13 @@ class Rules:
         if size is None or not self.e.frame.final:
             return
         if dst is not None and dst.taint and dst.ptrs:
-            self._offset(ins, dst, dst_expr)
+            a, b = self.e.parts(dst_expr, st), self.e.parts(size_expr, st)
+            if not any(self.e.compared_together(x, y, st) for x in a for y in b):
+                self._offset(ins, dst, dst_expr)
+                if a and b:
+                    self._apart(ins, dst, size, size_expr)
+        if size.origin:
+            self.saw("length", ins.pos, f"{show(size_expr)} bytes in {ins.name}()")
         if not size.taint:
             return
         name = show(size_expr)
@@ -421,6 +464,18 @@ class Rules:
                             f"which is {min(have)} bytes, and copy out what follows", size, note, cwe=126,
                             **extra)
 
+    def _apart(self, ins, dst: Value, size: Value, size_expr) -> None:
+        """Offset and length each have a limit, but nothing limits their sum."""
+        whole = [self.e.whole(p) for p in self.e.targets(dst)]
+        if not size.taint or None in whole or not whole or not (dst.capped and size.capped) \
+                or None in (dst.hi, size.hi) or "VAGUE" in dst.labels | size.labels:
+            return
+        if dst.hi > min(whole) or size.hi > min(whole) or dst.hi + size.hi <= min(whole):
+            return  # too big alone is reported elsewhere
+        self.report("tainted-length", ins.pos, f"offset and {show(size_expr)} are each limited, but together they reach "
+                    f"{dst.hi + size.hi} in a buffer of {min(whole)} bytes", size, f"{ins.name}() writes there",
+                    check="length", data=size.taint | dst.taint)
+
     def _offset(self, ins, dst: Value, expr: Expr) -> None:
         sizes = [self.e.whole(p) for p in self.e.targets(dst)]
         if dst.capped and (dst.hi is None or None in sizes or dst.hi <= min(sizes, default=0)):
@@ -438,6 +493,7 @@ class Rules:
         if not sizes or step is None:
             return
         name = show(e.index)
+        self.saw("length", self.e.position, f"{show(e)} indexed by {name}")
         if None in sizes:
             if not write or i.capped or (i.hi is not None and i.hi < 256):
                 return
@@ -462,8 +518,11 @@ class Rules:
                 self.index(dst, i, st, write=True)
             elif i is None or i.exact is None:
                 self._bumped(ins, dst, i, st)
+                if i is not None and v.taint:
+                    self._until_told(ins, dst, i, v, st)
         name = next(iter(ir.names_in(dst)), "")
-        if "WEAKRNG" in v.labels and self.e.apis.is_a("security_value", name) and not self.e.apis.is_a("not_secret", name):
+        if "WEAKRNG" in v.labels and self.e.apis.is_a("security_value", name) \
+                and (words(name) >= {"session", "id"} or not self.e.apis.is_a("not_secret", name)):
             self._weak_random(ins.pos, show(dst), v)
         if v.taint and "PLAIN" in v.labels and _is_global(dst, self.e.frame.fn.name):
             self.report("unauth-crypto", ins.pos, f"{show(dst)} is set from decrypted data that nothing has authenticated",
@@ -482,6 +541,35 @@ class Rules:
                         f"{show(dst.ptr)} and is never checked", trip, f"{show(dst)} is written", check="length",
                         data=trip.taint)
             return
+
+    def _until_told(self, ins: Assign, dst: Deref, i: Value, v: Value, st: State) -> None:
+        """`buf[i++] = byte` in a loop that ends when the sender says so, not when buf is full."""
+        name = show(dst.index).strip("+-() ")
+        if "VAGUE" in i.labels or f"{self.e.frame.fn.name}::{name}".split("#")[0] not in self.e.locals_:
+            return  # a position kept in a global or a parameter may be limited elsewhere
+        pt = dst.ptr.type
+        step = self.e.layout.size(pt.inner) if pt.is_pointer and pt.inner is not None else None
+        sizes = [self.e.whole(p) for p in self.e.targets(self.e.eval(dst.ptr, st))]
+        if not sizes or None in sizes or not step or (i.hi is not None and i.hi < min(sizes) // step):
+            return
+        self.report("tainted-length", ins.pos, f"{show(dst.index)} keeps growing until the sender stops, but "
+                    f"{show(dst.ptr)} has {min(sizes) // step} elements", v, f"{show(dst)} is written",
+                    check="length", data=v.taint)
+
+    def formatted(self, ins: Call, e: Expr, v: Value, st: State) -> None:
+        if isinstance(_strip(e), Str):
+            return
+        text = self.e.pointee(v, st)
+        if text.taint:
+            self.report("format-string", ins.pos, f"{show(e)} comes from {self._where_from(text)} and is used as the "
+                        f"format of {ins.name}()", text, f"{ins.name}() interprets it", data=text.taint)
+
+    def weak(self, ins: Call, what: str) -> None:
+        self.report("weak-crypto", ins.pos, f"{ins.name}() {what}")
+
+    def tag_length(self, ins: Call, v: Value | None) -> None:
+        if v is not None and v.exact is not None and 0 < v.exact < MIN_TAG:
+            self.report("weak-crypto", ins.pos, f"the tag is cut to {v.exact} bytes, short enough to guess")
 
     def string_copy(self, ins: Call, dst: Value, src_ptr: Value, src: Value) -> None:
         have = [self.e.whole(p) for p in self.e.targets(src_ptr)]
@@ -520,7 +608,7 @@ class Rules:
             if not (isinstance(c, Bin) and c.op in ("!=", "==") and b.id in by_block and _in_loop(fn, b.id)):
                 continue
             sides = [_strip(c.a), _strip(c.b)]
-            if not all(isinstance(s, Deref) and not isinstance(s.index, Const) for s in sides):
+            if not all(isinstance(s, Deref) for s in sides):
                 continue
             mismatch = b.end.then if c.op == "!=" else b.end.other
             if _stays_in_loop(fn, mismatch):
@@ -528,7 +616,7 @@ class Rules:
             st = by_block[b.id]
             values = [self.e.pointee(self.e.eval(s.ptr, st), st) for s in sides]
             labels = values[0].labels | values[1].labels
-            names = [n for s in sides for n in ir.names_in(s.ptr)[:1]]
+            names = [show(s.ptr) if n[0] == "$" else n for s in sides for n in ir.names_in(s.ptr)[:1]]
             apis = self.e.apis
             if labels & {"MAC", "SECRET"} or ("HASH" not in labels and any(
                     apis.secret_name(n) or apis.mac_name(n) for n in names)):
@@ -538,6 +626,10 @@ class Rules:
     def whole_program(self, findings: list[Finding]) -> list[Finding]:
         e = self.e
         ignored = []
+        for pos, name in e.rng_calls.items():
+            if pos not in e.consumed:
+                ignored.append(Finding("rng-ignored", pos, _enclosing(e, pos), f"the result of {name}() is not tested",
+                                       [Step(pos, f"{name}() can fail and leave the buffer unchanged")], 252))
         for pos, (name, answer, ids) in e.checks.items():
             if pos in e.consumed:
                 continue
@@ -559,7 +651,8 @@ class Rules:
         for f in findings:
             if f.extra.get("flash") and f.pos in self.verified_later:
                 continue
-            if f.rule in ("unverified-image", "unauth-crypto") and f.data and any(f.data <= r.data for r in root_causes):
+            if f.rule in ("unverified-image", "unauth-crypto") and f.data and any(
+                    f.data <= r.data and e.related(f.function, r.function) for r in root_causes):
                 continue
             if f.rule in ("tainted-length", "length-overflow", "signed-length") and f.data:
                 # One unchecked length can reach several copies in a function; report it once.
@@ -568,6 +661,9 @@ class Rules:
                 key = (f.rule, f.pos.file, f.function)
             else:
                 key = (f.rule, f.pos.file, f.pos.line)
+            if TEST_CODE.search(f.pos.file) and f.severity != "low":
+                f.severity = "low"
+                f.message += " (test code)"
             old = best.get(key)
             if old is None or (f.pos.line < old.pos.line if key[0] in ("tainted-length", "length-overflow", "signed-length")
                                else len({s.pos.file for s in f.steps}) > len({s.pos.file for s in old.steps})):

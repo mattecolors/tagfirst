@@ -135,15 +135,59 @@ class Lowerer:
                 order.append(b)
         self.fn.order = order[::-1]
         self.fn.loop_heads = heads
-        seen_in: dict[str, set[int]] = {}
+        self.find_dead()
+
+    def find_dead(self) -> None:
+        """Work out, for each block, which numbers and pointers are never read again.
+        Dropping them keeps the states small, and two paths that differ only in a
+        variable nobody looks at any more count as the same. Arrays and structs stay,
+        because leaving a key in one is itself a finding."""
+        plain, taken = set(), set()
+        reads: list[set[str]] = []
+        writes: list[set[str]] = []
         for b in self.blocks:
-            for e in ir.block_exprs(b):
-                for x in ir.walk(e):
-                    if isinstance(x, Var) and x.name.startswith("$"):
-                        seen_in.setdefault(x.obj, set()).add(b.id)
-        for obj, where in seen_in.items():
-            if len(where) == 1:
-                self.blocks[where.pop()].done_with.append(obj)
+            r, w = set(), set()
+            for ins in b.instrs:
+                target = ins.dst if isinstance(ins, (Assign, Call)) else ins.var if isinstance(ins, ir.Decl) else None
+                if isinstance(ins, ir.Decl) or isinstance(target, Var) and target.name[0] == "$":
+                    if target.type.kind in ("int", "ptr"):
+                        plain.add(target.obj)
+                for e in ir.exprs(ins):
+                    if e is not target or not isinstance(e, Var):
+                        self._read(e, r, w, taken)
+                if isinstance(target, Var):
+                    w.add(target.obj)
+            tested = b.end.cond if isinstance(b.end, Branch) else b.end.value if isinstance(b.end, Switch) else None
+            if tested is not None:
+                self._read(tested, r, w, taken)
+            reads.append(r)
+            writes.append(w)
+        plain -= taken
+        live = [r & plain for r in reads]
+        moving = True
+        while moving:
+            moving = False
+            for b in reversed(self.fn.order):
+                now = set(live[b])
+                for s in self.blocks[b].successors():
+                    now |= live[s] - writes[b]
+                if len(now) != len(live[b]):
+                    live[b] = now
+                    moving = True
+        for b in self.blocks:
+            b.dead = sorted(plain - live[b.id])
+
+    @staticmethod
+    def _read(e, reads: set, written: set, taken: set) -> None:
+        for x in ir.walk(e):
+            if isinstance(x, Var) and x.obj not in written:
+                reads.add(x.obj)
+            elif isinstance(x, Addr):
+                inner = x.of
+                while isinstance(inner, Field) and not inner.arrow:
+                    inner = inner.base
+                if isinstance(inner, Var):
+                    taken.add(inner.obj)
 
     def pos(self, node: Node) -> Pos:
         if self.pinned:

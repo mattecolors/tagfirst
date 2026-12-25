@@ -47,6 +47,7 @@ class Summary:
     findings: list
     kinds: set
     sites: frozenset  # sites that were already known when the function was entered
+    fresh: dict | None = None  # per object, the sites the call itself brought in
 
 
 @dataclass
@@ -73,7 +74,10 @@ class Engine:
         self.stack: list[Frame] = []
         self.checks: dict[Pos, tuple[str, str, frozenset]] = {}  # verification calls seen: name, where the answer is, data
         self.consumed: set[Pos] = set()  # ...whose outcome something looked at
+        self.rng_calls: dict[Pos, str] = {}
+        self.together: set[frozenset] = set()  # pairs of locations handed to one helper
         self.declared: dict[str, Pos] = {}
+        self.locals_: set[str] = set()
         self.bounded_fields: dict[tuple[str, str], Pos] = {}  # struct fields some branch limits
         self.wiped_by_hand: set[str] = set()  # objects cleared by a volatile store
         self.models = Models(self)
@@ -91,6 +95,10 @@ class Engine:
         for defs in self.project.functions.values():
             for d in defs:
                 self.functions[(d.name, d.file)] = lowerer.lower(d)
+        self._reach_cache: dict[str, set[str]] = {}
+        self._callees_by_name: dict[str, set[str]] = {}
+        for f in self.functions.values():
+            self._callees_by_name.setdefault(f.name, set()).update(f.callees)
         self._survey_globals(lowerer)
         called = {c for f in self.functions.values() for c in f.callees}
         order = sorted(self.functions.values(),
@@ -100,6 +108,11 @@ class Engine:
             if (fn.name, fn.file) not in self.summaries:
                 findings += self.run_root(fn, fn.name == "main", fn.name in called)
         return self.rules.whole_program(findings)
+
+    def recognised(self) -> dict[tuple[str, Pos], str]:
+        """Everything in the program that some rule had an opinion about."""
+        inputs = {("input", s.pos): s.what for s in self.sites.values() if s.what not in ("encryption", "checked data")}
+        return {**inputs, **self.rules.seen}
 
     def _survey_globals(self, lowerer: Lowerer) -> None:
         """Which globals each function can reach, and how each global gets written."""
@@ -142,6 +155,10 @@ class Engine:
             t = CType("array", inner=t.inner, count=len(init.items))
         self.types[obj] = t
         if init is None and const:
+            # `static const uint8_t iv[12];` has no initializer, so C fills it with zeros.
+            note = (Step(pos, f"{obj.split('::')[-1]} has no initializer, so it is all zero"),)
+            for state in (self.boot_state, self.any_state):
+                state.objs[obj] = {(): Value(0, 0, const=True, trace=note)}
             return
         for state, known in ((self.boot_state, True), (self.any_state, const or not writes)):
             if not known:
@@ -199,12 +216,29 @@ class Engine:
         return inner is not None and inner.kind in ("int", "struct", "void") and (
             self.apis.is_a("packet", p.name) or (inner.kind == "struct" and self.apis.is_a("packet", inner.tag)))
 
+    def related(self, a: str, b: str) -> bool:
+        """True if one function is the other or calls it. Two unrelated callers of one
+        read helper see the same read site, but a bug in one says nothing about the other."""
+        return a == b or b in self._calls(a) or a in self._calls(b)
+
+    def _calls(self, name: str) -> set[str]:
+        if name not in self._reach_cache:
+            seen, todo = set(), [name]
+            by_name = self._callees_by_name
+            while todo:
+                for c in by_name.get(todo.pop(), ()):
+                    if c not in seen:
+                        seen.add(c)
+                        todo.append(c)
+            self._reach_cache[name] = seen
+        return self._reach_cache[name]
+
     # One function
 
     def solve(self, fn: Function, entry: State, depth: int) -> Summary:
         frame = Frame(fn, depth)
         self.stack.append(frame)
-        known = frozenset(_sites(entry))
+        known = frozenset().union(*map(_sites, entry.objs.values()))
         rank = {b: i for i, b in enumerate(fn.order)}
         states: dict[int, State] = {0: entry}
         visits: dict[int, int] = {}
@@ -213,8 +247,8 @@ class Engine:
             b = fn.order[heapq.heappop(queue)]
             queued.discard(b)
             for succ, out in self.transfer(fn.blocks[b], states[b].copy()):
-                for temp in fn.blocks[b].done_with:
-                    out.objs.pop(temp, None)
+                for gone in fn.blocks[succ].dead:
+                    out.objs.pop(gone, None)
                 old = states.get(succ)
                 n = visits[succ] = visits.get(succ, 0) + 1
                 settle = n > WIDEN_AFTER and succ in fn.loop_heads
@@ -222,7 +256,7 @@ class Engine:
                 if old is not None:
                     if settle:
                         new = widen(old, new)
-                    if new.objs == old.objs or n > MAX_VISITS:
+                    if new is old or new.objs == old.objs or n > MAX_VISITS:
                         continue
                 states[succ] = new
                 if succ not in queued:
@@ -250,6 +284,7 @@ class Engine:
             elif isinstance(ins, Decl):
                 self.types[ins.var.obj] = ins.var.type
                 self.declared[ins.var.obj] = ins.pos
+                self.locals_.add(ins.var.obj.split("#")[0])
                 st.objs[ins.var.obj] = {(): UNKNOWN}
             elif isinstance(ins, Call):
                 after = self.call(ins, st)
@@ -318,17 +353,21 @@ class Engine:
     # Values
 
     def eval(self, e: Expr, st: State) -> Value:
+        if isinstance(e, (Var, Field, Deref)):
+            return self.load(e, st)
         if isinstance(e, Const):
-            v = number(e.value)
-            if ir.names_an_address(e):
-                v = v.but(region=e.name)
+            v = e.__dict__.get("_value")
+            if v is None:
+                v = e.__dict__["_value"] = number(e.value, region=e.name if ir.names_an_address(e) else None)
             return v
         if isinstance(e, Str):
             return Value(ptrs=frozenset([Ptr(("$str", e.text))]))
         if isinstance(e, FuncRef):
             return Value(ptrs=frozenset([Ptr(("&fn", e.name))]))
-        if isinstance(e, (Var, Field, Deref)):
-            return self.load(e, st)
+        if isinstance(e, Addr) and isinstance(e.of, Deref) and e.of.index is not None and e.of.ptr.type.is_pointer:
+            at, i = self.eval(e.of.ptr, st), self.eval(e.of.index, st)
+            if at.ptrs and i.taint:  # &buf[n] is buf + n
+                return self._pointer_math(Bin("+", e.of.ptr, e.of.index, type=e.of.ptr.type), at, i)
         if isinstance(e, Addr):
             places = self.places(e.of, st)
             region = next((loc[0][1:] for loc, _ in places if loc[0][0] == "@"), None)
@@ -698,9 +737,32 @@ class Engine:
                 out.put(("!le", pa[0][0], pb[0][0]), number(1))
             if op in (">", ">=", "=="):
                 out.put(("!le", pb[0][0], pa[0][0]), number(1))
+        if op in ("<", "<=", ">", ">="):
+            small, large = (a, b) if op in ("<", "<=") else (b, a)
+            left = self.parts(small, st)
+            if isinstance(_uncast(large), Bin) and _uncast(large).op == "-":
+                left = left + self.parts(_uncast(large).b, st)  # n <= SIZE - off
+            for i, x in enumerate(left):
+                for y in left[i + 1:]:
+                    out.put(("!sum", x, y), number(1))
         self.rules.assumed(a, op, b, va, vb, out)
         self.sweep(out)
         return out
+
+    def parts(self, e: Expr | None, st: State) -> list[Loc]:
+        """The variables added up in an expression, by where they live."""
+        e = _uncast(e)
+        if isinstance(e, Bin) and e.op == "+":
+            return self.parts(e.a, st) + self.parts(e.b, st)
+        if isinstance(e, Addr) and isinstance(e.of, Deref):
+            return self.parts(e.of.index, st)
+        if not isinstance(e, (Var, Field, Deref)) or e.type.kind != "int":
+            return []
+        at = self.places(e, st)
+        return [at[0][0]] if len(at) == 1 else []
+
+    def compared_together(self, x: Loc, y: Loc, st: State) -> bool:
+        return st.fact("!sum", x, y) or st.fact("!sum", y, x) or frozenset((x, y)) in self.together
 
     def _bound(self, e: Expr, op: str, other: Value, st: State) -> None:
         """Record in st what `e op other` being true says about the variable inside e."""
@@ -863,9 +925,10 @@ class Engine:
                 st.put(loc, join_values(old, v).but(used=NONE, cases=(), lit=None))
 
     def forget_order(self, loc: Loc, st: State) -> None:
-        cells = st.objs.get("!le")
-        if cells and any(loc in p for p in cells):
-            st.objs["!le"] = {p: v for p, v in cells.items() if loc not in p}
+        for fact in ("!le", "!sum"):
+            cells = st.objs.get(fact)
+            if cells and any(loc in p for p in cells):
+                st.objs[fact] = {p: v for p, v in cells.items() if loc not in p}
 
     def initialize(self, loc: Loc, t: CType, init: Expr, st: State, pos: Pos) -> None:
         note = (Step(pos, f"{loc[-1].split('::')[-1]} is initialised with fixed bytes"),)
@@ -989,6 +1052,10 @@ class Engine:
             return self.unknown_call(ins, args, st)
         for v in args:
             self.consumed |= v.checks
+        if fn.ret.kind != "void" and len(args) > 1:
+            # A helper that takes both numbers may well be the one comparing their sum.
+            at = [loc for a in ins.args for loc in self.parts(a, st)[:1]]
+            self.together |= {frozenset((x, y)) for x in at for y in at if x != y}
         entry = self._entry_state(fn, ins, args, st)
         key = frozenset((obj, frozenset(c.items())) for obj, c in entry.objs.items())
         summary = cache.get(key)
@@ -1015,7 +1082,7 @@ class Engine:
         """The part of the caller's state the callee can see. This is the memo key, so
         leaving out what it cannot touch is what makes calls share results."""
         entry = State()
-        todo = [obj for obj in st.objs if (is_fact(obj) and obj not in ("!le", "!trip")) or obj[0] == "@"]
+        todo = [obj for obj in st.objs if (is_fact(obj) and obj not in ("!le", "!trip", "!sum")) or obj[0] == "@"]
         todo += [obj for obj in fn.globals_used if obj in st.objs]
         for p, v in zip(fn.params, args):
             self.types[p.obj] = p.type
@@ -1043,7 +1110,7 @@ class Engine:
         local = fn.name + "::"
         out = st.copy()
         for obj, cells in exit.objs.items():
-            if not obj.startswith(local) and obj not in ("!le", "!trip"):
+            if not obj.startswith(local) and obj not in ("!le", "!trip", "!sum"):
                 out.objs[obj] = cells
         if "!le" in out.objs:
             same = {obj for obj, cells in out.objs.items() if st.objs.get(obj) is cells}
@@ -1079,17 +1146,22 @@ class Engine:
                         facts.append((where, new, old))
                 cases.append(Case(c.lo, c.hi, tuple(facts)))
             ret = ret.but(cases=tuple(cases))
-        self.result(ins, self.rules.returned(fn, ins, ret), out)
+        self.result(ins, self.rules.returned(fn, ins, ret, summary.kinds), out)
         self.sweep(out)
         return out
 
     def _rename_sites(self, summary: Summary, pos: Pos) -> State:
         """Two calls to the same read helper bring in different bytes, so tell them apart."""
-        fresh = {s for s in _sites(summary.exit) if s not in summary.sites and not str(s[0]).startswith("@")}
-        if not fresh:
+        if summary.fresh is None:
+            summary.fresh = {}
+            for obj, cells in summary.exit.objs.items():
+                new = {s for s in _sites(cells) - summary.sites if not str(s[0]).startswith("@")}
+                if new:
+                    summary.fresh[obj] = new
+        if not summary.fresh:
             return summary.exit
         names = {}
-        for s in fresh:
+        for s in set().union(*summary.fresh.values()):
             names[s] = (pos, *s)[:5]
             self.sites.setdefault(names[s], self.sites[s])
         renewed = set(names.values())  # an earlier check on an earlier read does not carry over
@@ -1098,7 +1170,7 @@ class Engine:
             return frozenset(Origin(names.get(o.site, o.site), o.path) for o in group) if group else group
 
         def value(v: Value) -> Value:
-            if not (v.taint or v.origin or v.hashed or v.cases):
+            if v.sites.isdisjoint(names):
                 return v
             return v.but(taint=ids(v.taint), origin=ids(v.origin), hashed=ids(v.hashed), cases=tuple(
                 Case(c.lo, c.hi, tuple((where(w), value(n), value(o)) for w, n, o in c.facts)) for c in v.cases))
@@ -1108,7 +1180,14 @@ class Engine:
 
         return State({obj: {where(p): value(v) for p, v in cells.items()
                             if obj != "!clean" or p[0].site not in renewed}
+                      if obj in summary.fresh or obj == "!clean" else cells
                       for obj, cells in summary.exit.objs.items()})
+
+
+def _uncast(e):
+    while isinstance(e, Cast):
+        e = e.a
+    return e
 
 
 def _overwritten(old: Value, now: Value) -> bool:
@@ -1205,17 +1284,16 @@ def _flatten(init: Init):
             yield item
 
 
-def _sites(st: State | None):
-    if st is None:
-        return
-    for cells in st.objs.values():
-        for path, v in cells.items():
-            for group in (v.taint, v.origin, v.hashed):
-                for o in group:
-                    yield o.site
-            for part in path:
-                if isinstance(part, Origin):
-                    yield part.site
+def _sites(cells: dict) -> set:
+    """Every read site that one object's values or fields mention."""
+    out = set()
+    for path, v in cells.items():
+        if v.sites:
+            out |= v.sites
+        for part in path:
+            if isinstance(part, Origin):
+                out.add(part.site)
+    return out
 
 
 sys.setrecursionlimit(10000)

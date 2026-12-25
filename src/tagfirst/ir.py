@@ -12,6 +12,21 @@ from dataclasses import dataclass, field
 from .ctype import CType, INT, UNKNOWN
 
 
+def hash_once(cls):
+    """Keep a frozen object's hash after working it out. These are looked up millions of times."""
+    work_out = cls.__hash__
+
+    def __hash__(self):
+        d = self.__dict__
+        h = d.get("_hash")
+        if h is None:
+            h = d["_hash"] = work_out(self)
+        return h
+    cls.__hash__ = __hash__
+    return cls
+
+
+@hash_once
 @dataclass(frozen=True)
 class Pos:
     file: str
@@ -151,7 +166,7 @@ class Block:
     id: int
     instrs: list = field(default_factory=list)
     end: object = None  # Jump, Branch, Switch, Either, or None for "leaves the function"
-    done_with: list[str] = field(default_factory=list)  # temporaries nothing later reads
+    dead: list[str] = field(default_factory=list)  # plain locals nothing reads from here on
 
     def successors(self) -> list[int]:
         e = self.end

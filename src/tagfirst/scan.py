@@ -33,27 +33,33 @@ class Result:
     file_count: int
     suppressed: list[tuple[Finding, str]] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+    recognised: list[tuple[str, str, int, str]] = field(default_factory=list)  # kind, file, line, what
+    left_out: dict[str, int] = field(default_factory=dict)  # library -> source files not analysed
     known: int = 0  # left out because a baseline or an older revision already had them
 
 
-def scan(paths: list[Path], root: Path, apis: list[Path] = (), exclude: list[str] = ()) -> Result:
+def scan(paths: list[Path], root: Path, apis: list[Path] = (), exclude: list[str] = (),
+         bundled: bool = False) -> Result:
     for p in paths:
         if not p.exists():
             raise ScanError(f"{p}: no such file or directory")
     extra = list(apis)
     if (root / CONFIG).is_file() and root / CONFIG not in extra:
         extra.insert(0, root / CONFIG)
-    project = Project(paths, exclude, root)
+    project = Project(paths, exclude, root, bundled)
     if not project.lines:
         raise ScanError("no .c or .h files found under " + ", ".join(map(str, paths)))
     result = Result([], project.lines, project.line_count, len(project.lines))
-    for f in Engine(project, Apis(extra)).run():
+    result.left_out = project.left_out
+    engine = Engine(project, Apis(extra))
+    for f in engine.run():
         reason = _suppression(f, project.lines.get(f.pos.file, []), result.warnings)
         if reason:
             result.suppressed.append((f, reason))
         else:
             result.findings.append(f)
     result.findings.sort(key=triage_key)
+    result.recognised = sorted({(kind, pos.file, pos.line, what) for (kind, pos), what in engine.recognised().items()})
     result.warnings += [f"{file}: {n} places did not parse and were skipped"
                         for file, n in project.parse_errors.items() if file.endswith(".c")]
     return result
@@ -108,7 +114,8 @@ def read_baseline(path: Path) -> set[str]:
         raise ScanError(f"cannot read baseline {path}: {e}") from None
 
 
-def known_at(revision: str, paths: list[Path], root: Path, apis: list[Path], exclude: list[str]) -> set[str]:
+def known_at(revision: str, paths: list[Path], root: Path, apis: list[Path], exclude: list[str],
+             bundled: bool = False) -> set[str]:
     """Fingerprints of what the same scan reports on an older commit."""
     def git(*args: str) -> bytes:
         done = subprocess.run(["git", "-C", str(root), *args], capture_output=True)
@@ -131,6 +138,6 @@ def known_at(revision: str, paths: list[Path], root: Path, apis: list[Path], exc
         if not moved:
             return set()
         try:
-            return set(fingerprints(scan(moved, old_root, apis, exclude)))
+            return set(fingerprints(scan(moved, old_root, apis, exclude, bundled)))
         except ScanError:
             return set()  # the old revision had no C code here

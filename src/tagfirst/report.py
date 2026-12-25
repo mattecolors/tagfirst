@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import textwrap
+from collections import Counter
 
 from . import __version__
 from .rules import RULES, Finding
@@ -42,6 +43,41 @@ def terminal(result: Result, color: bool, width: int = 100) -> str:
     if result.known:
         summary += f"; {result.known} already known"
     out.append(summary)
+    if result.left_out:
+        out += textwrap.wrap("Left out " + ", ".join(f"{n} source files of {lib}" for lib, n in result.left_out.items())
+                             + ". Use --bundled to include them.", width)
+    out += textwrap.wrap(looked_at(result), width)
+    return "\n".join(out)
+
+
+KINDS = {"input": ("place", "places", "where outside data comes in"), "install": ("install or boot", "installs or boots", ""),
+         "check": ("signature or tag check", "signature or tag checks", ""), "encryption": ("encryption", "encryptions", ""),
+         "decryption": ("decryption", "decryptions", ""), "random": ("random number call", "random number calls", ""),
+         "length": ("length or index from outside", "lengths or indexes from outside", "")}
+
+
+def looked_at(result: Result) -> str:
+    """No findings can mean the code is fine or that nothing in it was understood. Say which."""
+    count = Counter(kind for kind, *_ in {r[:3] for r in result.recognised})
+    parts = [" ".join(filter(None, (str(count[k]), one if count[k] == 1 else many, rest)))
+             for k, (one, many, rest) in KINDS.items() if count[k]]
+    if not count["input"]:
+        return ("Did not recognise any place where outside data comes in, so most rules had nothing to follow. If this "
+                "code reads from a wire or a chip with its own functions, describe them in tagfirst.toml.")
+    return "Looked at " + ", ".join(parts) + ". Use --checked to list them."
+
+
+def checked(result: Result) -> str:
+    flagged = {(s.pos.file, s.pos.line) for f in result.findings for s in f.steps} | {
+        (f.pos.file, f.pos.line) for f in result.findings}
+    out = []
+    for kind, (_, many, rest) in KINDS.items():
+        rows = {(file, line): what for k, file, line, what in result.recognised if k == kind}
+        if rows:
+            out.append(f"{many} {rest}".strip().capitalize() + f" ({len(rows)})")
+            out += [f"  {'!' if at in flagged else ' '} {at[0]}:{at[1]}  {what}" for at, what in rows.items()]
+            out.append("")
+    out.append("! marks a line that one of the findings goes through." if flagged else "No findings.")
     return "\n".join(out)
 
 
@@ -63,7 +99,10 @@ def to_json(result: Result) -> str:
         "tool": "tagfirst", "version": __version__, "files": result.file_count, "lines": result.line_count,
         "findings": [as_dict(f, p) for f, p in zip(result.findings, fingerprints(result))],
         "suppressed": [{"rule": f.rule, "file": f.pos.file, "line": f.pos.line, "reason": why}
-                       for f, why in result.suppressed]}, indent=1)
+                       for f, why in result.suppressed],
+        "left_out": result.left_out,
+        "recognised": [{"kind": k, "file": file, "line": line, "what": what}
+                       for k, file, line, what in result.recognised]}, indent=1)
 
 
 def to_sarif(result: Result) -> str:

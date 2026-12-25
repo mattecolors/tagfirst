@@ -13,8 +13,13 @@
 #   set_key     `key` goes into `ctx`; a cipher context may take a `nonce` too
 #   hash, hash_update, hash_final, mac, mac_update, mac_final
 #   compare     0 means equal unless `ok` says otherwise; ct = true if constant time
+#   weak = "..." reports any use; collides marks hashes with known collisions; can_fail marks
+#               generators whose return code matters; tag_len and format are argument positions
 #   kdf, rng, weak_rng, time, uid, wipe, memset, copy, strcopy, alloc, send, log, boot,
-#   key_load, halt, pass (returns its argument reshaped), pure (no effect the analysis cares about)
+#   key_load, halt, pass (returns its argument reshaped), pure (no effect the analysis cares about),
+#   sprint (formats into `out`), parse (turns text into a number)
+#   stream calls may say which way they go: `encrypts` is the position of a flag that is 1 to encrypt.
+#   tagged = true when the tag is produced or checked by a later call
 
 [names]
 # Compared with the words of an identifier: rxNonce and rx_nonce both contain "nonce".
@@ -39,6 +44,63 @@ boot = ["*APP*", "*FW*", "*FIRMWARE*", "*IMAGE*", "*BOOT*", "*SLOT*", "*EXEC*", 
 base = ["*UART*", "*USART*", "*SPI*", "*I2C*", "*CAN*", "*RADIO*", "*USB*", "*UCA?*"]
 field = ["DR", "RDR", "RXD", "RXDATA", "FIFO", "RXDR", "DATA", "RXBUF", "D"]
 
+# Old or misused algorithms. `weak` is the reason shown to the user.
+
+[[api]]
+names = ["wc_AesEcbEncrypt"]
+kind = "encrypt"
+weak = "uses ECB, so equal blocks of data give equal blocks of ciphertext"
+ctx = 0
+out = 1
+in = 2
+len = 3
+
+[[api]]
+names = ["wc_AesEcbDecrypt"]
+kind = "decrypt"
+weak = "uses ECB, so equal blocks of data give equal blocks of ciphertext"
+ctx = 0
+out = 1
+in = 2
+len = 3
+
+[[api]]
+names = ["wc_Des_SetKey", "wc_Des3_SetKey"]
+kind = "set_key"
+weak = "sets up DES or 3DES, which are withdrawn"
+ctx = 0
+key = 1
+nonce = 2
+
+[[api]]
+names = ["wc_Arc4SetKey"]
+kind = "set_key"
+weak = "sets up RC4, which leaks plaintext"
+ctx = 0
+key = 1
+
+[[api]]
+names = ["mbedtls_des_setkey_enc", "mbedtls_des_setkey_dec", "mbedtls_des3_set2key_enc", "mbedtls_des3_set2key_dec", "mbedtls_des3_set3key_enc", "mbedtls_des3_set3key_dec"]
+kind = "set_key"
+weak = "sets up DES or 3DES, which are withdrawn"
+ctx = 0
+key = 1
+
+[[api]]
+names = ["mbedtls_arc4_setup"]
+kind = "set_key"
+weak = "sets up RC4, which leaks plaintext"
+ctx = 0
+key = 1
+
+[[api]]
+names = ["wc_Md5Hash", "wc_ShaHash", "mbedtls_md5", "mbedtls_md5_ret", "mbedtls_sha1", "mbedtls_sha1_ret"]
+kind = "hash"
+collides = true
+in = 0
+len = 1
+out = 2
+
 # wolfCrypt
 
 [[api]]
@@ -49,7 +111,7 @@ key = 1
 nonce = 3
 
 [[api]]
-names = ["wc_AesGcmSetKey", "wc_AesCcmSetKey", "wc_Chacha_SetKey", "wc_Des3_SetKey", "wc_Arc4SetKey"]
+names = ["wc_AesGcmSetKey", "wc_AesCcmSetKey", "wc_Chacha_SetKey"]
 kind = "set_key"
 ctx = 0
 key = 1
@@ -76,7 +138,7 @@ in = 2
 len = 3
 
 [[api]]
-names = ["wc_AesCbcDecrypt", "wc_AesEcbDecrypt"]
+names = ["wc_AesCbcDecrypt"]
 kind = "decrypt"
 ctx = 0
 out = 1
@@ -101,6 +163,7 @@ in = 2
 len = 3
 nonce = 4
 tag = 6
+tag_len = 7
 
 [[api]]
 names = ["wc_AesGcmDecrypt", "wc_AesCcmDecrypt"]
@@ -113,6 +176,7 @@ len = 3
 nonce = 4
 aad = 8
 ok = 0
+tag_len = 7
 
 [[api]]
 names = ["wc_ChaCha20Poly1305_Encrypt"]
@@ -191,7 +255,7 @@ ctx = 0
 out = 1
 
 [[api]]
-names = ["wc_Sha256Hash", "wc_ShaHash", "wc_Sha512Hash", "wc_Sha3_256Hash", "wc_Sha384Hash", "wc_Md5Hash"]
+names = ["wc_Sha256Hash", "wc_Sha512Hash", "wc_Sha3_256Hash", "wc_Sha384Hash"]
 kind = "hash"
 in = 0
 len = 1
@@ -249,11 +313,13 @@ out = 2
 names = ["wc_RNG_GenerateBlock"]
 kind = "rng"
 out = 1
+can_fail = true
 
 [[api]]
 names = ["wc_GenerateSeed"]
 kind = "rng"
 out = 1
+can_fail = true
 
 [[api]]
 names = ["ForceZero", "wc_ForceZero", "mbedtls_platform_zeroize", "mbedtls_zeroize", "explicit_bzero", "memset_s", "memset_explicit", "SecureZeroMemory", "crypto_wipe", "sodium_memzero", "_set_secure", "OPENSSL_cleanse", "zeroize", "secure_zero", "secure_memzero", "secure_wipe", "memzero"]
@@ -320,6 +386,7 @@ nonce = 3
 in = 7
 out = 8
 tag = 10
+tag_len = 9
 
 [[api]]
 names = ["mbedtls_gcm_auth_decrypt"]
@@ -332,6 +399,7 @@ aad = 4
 in = 8
 out = 9
 ok = 0
+tag_len = 7
 
 [[api]]
 names = ["mbedtls_gcm_starts"]
@@ -357,6 +425,7 @@ nonce = 2
 in = 6
 out = 7
 tag = 8
+tag_len = 9
 
 [[api]]
 names = ["mbedtls_ccm_auth_decrypt"]
@@ -369,6 +438,7 @@ aad = 4
 in = 6
 out = 7
 ok = 0
+tag_len = 8
 
 [[api]]
 names = ["mbedtls_chachapoly_encrypt_and_tag"]
@@ -429,7 +499,7 @@ ctx = 0
 out = 1
 
 [[api]]
-names = ["mbedtls_sha256", "mbedtls_sha256_ret", "mbedtls_sha512", "mbedtls_sha512_ret", "mbedtls_sha1"]
+names = ["mbedtls_sha256", "mbedtls_sha256_ret", "mbedtls_sha512", "mbedtls_sha512_ret"]
 kind = "hash"
 in = 0
 len = 1
@@ -491,6 +561,7 @@ out = 7
 names = ["mbedtls_ctr_drbg_random", "mbedtls_hmac_drbg_random", "mbedtls_entropy_func"]
 kind = "rng"
 out = 1
+can_fail = true
 
 [[api]]
 names = ["psa_import_key"]
@@ -531,6 +602,7 @@ kind = "rng"
 out = 0
 
 # TinyCrypt and micro-ecc
+can_fail = true
 
 [[api]]
 names = ["tc_aes128_set_encrypt_key", "tc_aes128_set_decrypt_key"]
@@ -875,6 +947,7 @@ in = 2
 names = ["HAL_RNG_GenerateRandomNumber"]
 kind = "rng"
 out = 1
+can_fail = true
 
 [[api]]
 names = ["uart_read_bytes"]
@@ -985,7 +1058,17 @@ kind = "alloc"
 len = 0
 
 [[api]]
-names = ["printf", "puts", "putchar", "fprintf", "dprintf", "vprintf", "printk", "print_error", "print_debug", "print_info", "print_hex", "print_hex_debug", "print_hex_error", "print_hex_info", "ESP_LOGI", "ESP_LOGD", "ESP_LOGW", "ESP_LOGE", "LOG_DBG", "LOG_INF", "LOG_ERR", "LOG_WRN", "SEGGER_RTT_printf", "UARTprintf", "ESP_LOG_BUFFER_HEX", "BOOT_LOG_INF", "BOOT_LOG_DBG", "BOOT_LOG_ERR", "BOOT_LOG_WRN", "hexdump", "hex_dump", "dump_hex"]
+names = ["printf", "printk", "UARTprintf", "print_error", "print_debug", "print_info", "vprintf"]
+kind = "log"
+format = 0
+
+[[api]]
+names = ["fprintf", "dprintf", "SEGGER_RTT_printf", "syslog", "ESP_LOG_LEVEL"]
+kind = "log"
+format = 1
+
+[[api]]
+names = ["puts", "putchar", "print_hex", "print_hex_debug", "print_hex_error", "print_hex_info", "ESP_LOGI", "ESP_LOGD", "ESP_LOGW", "ESP_LOGE", "LOG_DBG", "LOG_INF", "LOG_ERR", "LOG_WRN", "ESP_LOG_BUFFER_HEX", "BOOT_LOG_INF", "BOOT_LOG_DBG", "BOOT_LOG_ERR", "BOOT_LOG_WRN", "hexdump", "hex_dump", "dump_hex"]
 kind = "log"
 
 [[api]]
@@ -1022,6 +1105,570 @@ addr = 0
 # Fallbacks for functions tagfirst has never heard of. They apply when the body is
 # not in the tree, or is there but shows no effect of this kind (bare register code).
 # Matched without regard to case; `except` patterns veto; first match wins.
+
+# PSA Crypto, one-shot and multi-part calls
+
+[[api]]
+names = ["psa_mac_compute"]
+kind = "mac"
+in = 2
+len = 3
+out = 4
+
+[[api]]
+names = ["psa_hash_compute"]
+kind = "hash"
+in = 1
+len = 2
+out = 3
+
+[[api]]
+names = ["psa_cipher_encrypt"]
+kind = "encrypt"
+in = 2
+len = 3
+out = 4
+
+[[api]]
+names = ["psa_cipher_decrypt"]
+kind = "decrypt"
+in = 2
+len = 3
+out = 4
+
+[[api]]
+names = ["psa_cipher_set_iv"]
+kind = "set_key"
+ctx = 0
+nonce = 1
+
+[[api]]
+names = ["psa_hash_update"]
+kind = "hash_update"
+ctx = 0
+in = 1
+len = 2
+
+[[api]]
+names = ["psa_hash_finish"]
+kind = "hash_final"
+ctx = 0
+out = 1
+
+[[api]]
+names = ["psa_mac_update"]
+kind = "mac_update"
+ctx = 0
+in = 1
+len = 2
+
+[[api]]
+names = ["psa_mac_sign_finish"]
+kind = "mac_final"
+ctx = 0
+out = 1
+
+[[api]]
+names = ["psa_key_derivation_output_bytes", "psa_export_key"]
+kind = "key_load"
+out = 1
+
+[[api]]
+names = ["psa_raw_key_agreement"]
+kind = "key_load"
+out = 4
+
+# mbedTLS, the rest
+
+[[api]]
+names = ["mbedtls_ssl_safer_memcmp"]
+kind = "compare"
+a = 0
+b = 1
+ct = true
+
+[[api]]
+names = ["mbedtls_ecdh_calc_secret"]
+kind = "key_load"
+out = 2
+
+[[api]]
+names = ["mbedtls_poly1305_mac"]
+kind = "mac"
+key = 0
+in = 1
+len = 2
+out = 3
+
+[[api]]
+names = ["mbedtls_ctr_drbg_seed", "mbedtls_hmac_drbg_seed"]
+kind = "rng"
+can_fail = true
+
+[[api]]
+names = ["mbedtls_md5_update", "mbedtls_md5_update_ret", "mbedtls_sha1_update", "mbedtls_sha1_update_ret"]
+kind = "hash_update"
+ctx = 0
+in = 1
+len = 2
+
+[[api]]
+names = ["mbedtls_md5_finish", "mbedtls_md5_finish_ret", "mbedtls_sha1_finish", "mbedtls_sha1_finish_ret"]
+kind = "hash_final"
+ctx = 0
+out = 1
+collides = true
+
+# wolfCrypt, the rest
+
+[[api]]
+names = ["wc_Poly1305SetKey"]
+kind = "set_key"
+ctx = 0
+key = 1
+
+[[api]]
+names = ["wc_Poly1305Update"]
+kind = "mac_update"
+ctx = 0
+in = 1
+len = 2
+
+[[api]]
+names = ["wc_Poly1305Final"]
+kind = "mac_final"
+ctx = 0
+out = 1
+
+[[api]]
+names = ["wc_AesCtrSetKey"]
+kind = "set_key"
+ctx = 0
+key = 1
+nonce = 3
+
+[[api]]
+names = ["wc_AesCbcEncryptWithKey"]
+kind = "encrypt"
+out = 0
+in = 1
+len = 2
+key = 3
+nonce = 5
+
+[[api]]
+names = ["wc_Md5Update"]
+kind = "hash_update"
+ctx = 0
+in = 1
+len = 2
+
+[[api]]
+names = ["wc_Md5Final"]
+kind = "hash_final"
+ctx = 0
+out = 1
+collides = true
+
+# BearSSL
+
+[[api]]
+names = ["br_gcm_reset", "br_eax_reset"]
+kind = "set_key"
+ctx = 0
+nonce = 1
+
+[[api]]
+names = ["br_ccm_reset"]
+kind = "set_key"
+ctx = 0
+nonce = 1
+
+[[api]]
+names = ["br_gcm_run", "br_ccm_run", "br_eax_run"]
+kind = "stream"
+ctx = 0
+encrypts = 1
+in = 2
+out = 2
+len = 3
+tagged = true
+
+[[api]]
+names = ["br_gcm_check_tag", "br_ccm_check_tag", "br_eax_check_tag"]
+kind = "verify"
+msg = 0
+ok = 1
+
+[[api]]
+names = ["br_gcm_check_tag_trunc", "br_eax_check_tag_trunc"]
+kind = "verify"
+msg = 0
+ok = 1
+tag_len = 2
+
+[[api]]
+names = ["br_poly1305_ctmul_run", "br_poly1305_ctmul32_run", "br_poly1305_i15_run"]
+kind = "stream"
+key = 0
+nonce = 1
+in = 2
+out = 2
+len = 3
+tag = 6
+encrypts = 8
+tagged = true
+
+[[api]]
+names = ["br_hmac_init"]
+kind = "set_key"
+ctx = 0
+
+[[api]]
+names = ["br_hmac_drbg_generate"]
+kind = "rng"
+out = 1
+
+[[api]]
+names = ["br_ecdsa_i31_vrfy_raw", "br_ecdsa_i31_vrfy_asn1", "br_ecdsa_i15_vrfy_raw", "br_ecdsa_i15_vrfy_asn1"]
+kind = "verify"
+msg = 1
+ok = 1
+
+[[api]]
+names = ["br_md5_update", "br_sha1_update"]
+kind = "hash_update"
+ctx = 0
+in = 1
+len = 2
+
+[[api]]
+names = ["br_md5_out", "br_sha1_out"]
+kind = "hash_final"
+ctx = 0
+out = 1
+collides = true
+
+# Monocypher, versions 3 and 4
+
+[[api]]
+names = ["crypto_lock"]
+kind = "encrypt"
+aead = true
+tag = 0
+out = 1
+key = 2
+nonce = 3
+in = 4
+len = 5
+
+[[api]]
+names = ["crypto_unlock"]
+kind = "decrypt"
+aead = true
+out = 0
+key = 1
+nonce = 2
+in = 4
+len = 5
+ok = 0
+
+[[api]]
+names = ["crypto_blake2b_keyed"]
+kind = "mac"
+out = 0
+key = 2
+in = 4
+len = 5
+
+[[api]]
+names = ["crypto_argon2", "crypto_x25519"]
+kind = "key_load"
+out = 0
+
+[[api]]
+names = ["crypto_chacha20_djb", "crypto_chacha20_ietf", "crypto_chacha20_x"]
+kind = "stream"
+out = 0
+in = 1
+len = 2
+key = 3
+nonce = 4
+
+[[api]]
+names = ["crypto_poly1305"]
+kind = "mac"
+out = 0
+in = 1
+len = 2
+key = 3
+
+# libsodium
+
+[[api]]
+names = ["crypto_secretbox_easy"]
+kind = "encrypt"
+aead = true
+out = 0
+in = 1
+len = 2
+nonce = 3
+key = 4
+
+[[api]]
+names = ["crypto_secretbox_open_easy"]
+kind = "decrypt"
+aead = true
+out = 0
+in = 1
+len = 2
+nonce = 3
+key = 4
+ok = 0
+
+[[api]]
+names = ["crypto_box_easy"]
+kind = "encrypt"
+aead = true
+out = 0
+in = 1
+len = 2
+nonce = 3
+key = 5
+
+[[api]]
+names = ["crypto_box_open_easy"]
+kind = "decrypt"
+aead = true
+out = 0
+in = 1
+len = 2
+nonce = 3
+key = 5
+ok = 0
+
+[[api]]
+names = ["crypto_aead_xchacha20poly1305_ietf_encrypt", "crypto_aead_chacha20poly1305_ietf_encrypt", "crypto_aead_chacha20poly1305_encrypt", "crypto_aead_aes256gcm_encrypt"]
+kind = "encrypt"
+aead = true
+out = 0
+in = 2
+len = 3
+nonce = 7
+key = 8
+
+[[api]]
+names = ["crypto_aead_xchacha20poly1305_ietf_decrypt", "crypto_aead_chacha20poly1305_ietf_decrypt", "crypto_aead_chacha20poly1305_decrypt", "crypto_aead_aes256gcm_decrypt"]
+kind = "decrypt"
+aead = true
+out = 0
+in = 3
+len = 4
+aad = 5
+nonce = 7
+key = 8
+ok = 0
+
+[[api]]
+names = ["crypto_sign_verify_detached"]
+kind = "verify"
+msg = 1
+ok = 0
+
+[[api]]
+names = ["crypto_sign_open"]
+kind = "verify"
+msg = 2
+ok = 0
+
+[[api]]
+names = ["crypto_auth", "crypto_auth_hmacsha256", "crypto_auth_hmacsha512256"]
+kind = "mac"
+out = 0
+in = 1
+len = 2
+key = 3
+
+[[api]]
+names = ["crypto_auth_verify", "crypto_auth_hmacsha256_verify", "crypto_auth_hmacsha512256_verify"]
+kind = "verify"
+msg = 1
+key = 3
+ok = 0
+
+[[api]]
+names = ["crypto_pwhash"]
+kind = "kdf"
+out = 0
+in = 2
+
+[[api]]
+names = ["crypto_kdf_derive_from_key", "crypto_scalarmult"]
+kind = "key_load"
+out = 0
+
+[[api]]
+names = ["crypto_generichash"]
+kind = "hash"
+out = 0
+in = 2
+len = 3
+
+[[api]]
+names = ["crypto_hash_sha256", "crypto_hash_sha512"]
+kind = "hash"
+out = 0
+in = 1
+len = 2
+
+[[api]]
+names = ["crypto_stream_xor", "crypto_stream_chacha20_xor", "crypto_stream_chacha20_ietf_xor", "crypto_stream_xsalsa20_xor"]
+kind = "stream"
+out = 0
+in = 1
+len = 2
+nonce = 3
+key = 4
+
+[[api]]
+names = ["randombytes_buf"]
+kind = "rng"
+out = 0
+
+[[api]]
+names = ["randombytes_random", "randombytes_uniform"]
+kind = "rng"
+
+# Buses, sockets and clocks
+
+[[api]]
+names = ["HAL_SPI_TransmitReceive"]
+kind = "source"
+what = "SPI"
+out = 2
+len = 3
+
+[[api]]
+names = ["HAL_I2C_Mem_Read"]
+kind = "source"
+what = "I2C"
+out = 4
+len = 5
+
+[[api]]
+names = ["HAL_CAN_GetRxMessage", "HAL_FDCAN_GetRxMessage"]
+kind = "source"
+what = "CAN"
+out = 3
+
+[[api]]
+names = ["HAL_QSPI_Receive", "HAL_OSPI_Receive", "HAL_XSPI_Receive"]
+kind = "flash_read"
+external = true
+
+[[api]]
+names = ["i2c_master_read_from_device"]
+kind = "source"
+what = "I2C"
+out = 2
+len = 3
+
+[[api]]
+names = ["i2c_read"]
+kind = "source"
+what = "I2C"
+out = 1
+len = 2
+
+[[api]]
+names = ["uart_poll_in"]
+kind = "source"
+what = "UART"
+out = 1
+
+[[api]]
+names = ["recvfrom", "lwip_recv", "lwip_recvfrom", "zsock_recv", "zsock_recvfrom"]
+kind = "source"
+what = "the network"
+out = 1
+len = 2
+
+[[api]]
+names = ["bt_gatt_notify"]
+kind = "send"
+in = 2
+len = 3
+
+[[api]]
+names = ["sys_rand_get"]
+kind = "weak_rng"
+out = 0
+
+[[api]]
+names = ["sys_rand32_get"]
+kind = "weak_rng"
+
+[[api]]
+names = ["k_uptime_get_32", "esp_timer_get_time"]
+kind = "time"
+
+[[api]]
+names = ["esp_read_mac", "esp_efuse_mac_get_default", "hwinfo_get_device_id"]
+kind = "uid"
+out = 0
+
+[[api]]
+names = ["DL_FactoryRegion_getUniqueID0"]
+kind = "uid"
+
+[[api]]
+names = ["MXC_AES_SetExtKey"]
+kind = "set_key"
+key = 0
+
+[[api]]
+names = ["DL_AES_setKey"]
+kind = "set_key"
+key = 1
+
+# C library
+
+[[api]]
+names = ["gets"]
+kind = "source"
+what = "standard input"
+out = 0
+
+[[api]]
+names = ["fgets"]
+kind = "source"
+what = "a stream"
+out = 0
+len = 1
+
+[[api]]
+names = ["sprintf", "vsprintf"]
+kind = "sprint"
+out = 0
+format = 1
+unbounded = true
+
+[[api]]
+names = ["snprintf", "vsnprintf"]
+kind = "sprint"
+out = 0
+format = 2
+
+[[api]]
+names = ["vfprintf"]
+kind = "log"
+format = 1
+
+[[api]]
+names = ["atoi", "atol", "strtol", "strtoul", "strtoull", "strtoumax"]
+kind = "parse"
+in = 0
+
 
 [[guess]]
 names = ["*uart*write*", "*uart*send*", "*uart*tx*", "*uart*put*", "*spi*write*", "*radio*send*", "*radio*tx*", "*usb*write*", "*usb*send*", "send_packet", "send_message", "send_response", "lora_send*", "*_transmit"]
