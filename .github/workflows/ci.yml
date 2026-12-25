@@ -24,8 +24,8 @@ jobs:
           python eval/score.py --range
 
   scan:
-    # Example of running tagfirst as a GitHub code-scanning step. It scans the
-    # practice firmware here; point it at your own source and set fail-on as you like.
+    # Example of code scanning, on the practice firmware. tagfirst exits 1 when it
+    # finds something; drop the last test to make findings fail your own build.
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -36,7 +36,7 @@ jobs:
         with:
           python-version: "3.11"
       - run: pip install -e .
-      - run: tagfirst range/vulnerable range/common range/sim/hal.h --root range -f sarif -o tagfirst.sarif
+      - run: tagfirst range/vulnerable range/common range/sim/hal.h --root range -f sarif -o tagfirst.sarif || [ $? -eq 1 ]
       - uses: github/codeql-action/upload-sarif@v4
         with:
           sarif_file: tagfirst.sarif
