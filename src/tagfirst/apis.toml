@@ -27,17 +27,19 @@ secret = ["key", "keys", "secret", "secrets", "pin", "password", "passwd", "pass
 mac = ["mac", "hmac", "cmac", "tag", "authtag"]
 not_secret = ["pub", "public", "pubkey", "id", "idx", "index", "len", "length", "size", "sz", "slot", "count", "num", "type", "handle", "addr", "address", "gpio", "port", "pad", "ok", "valid", "status", "state", "name", "press", "code", "bits", "offset", "info", "macro", "attr", "attributes", "hash", "ret", "rc", "err", "error", "result", "event", "scan", "cb", "ctx", "vendor", "product", "usage", "digest", "lookup", "map", "mux", "irq", "pressed", "test"]
 low_entropy = ["pin", "password", "passwd", "passphrase", "passcode", "uid", "serial", "deviceid"]
-security_value = ["nonce", "iv", "key", "salt", "challenge", "token", "session", "seed"]
+security_value = ["nonce", "iv", "key", "salt", "challenge", "chal", "chall", "token", "ticket", "session", "seed", "otp", "cookie"]
 version = ["version", "ver", "rollback", "revision", "fwver", "antirollback", "vers"]
 asserts = ["assert", "ASSERT", "configASSERT", "__ASSERT", "__ASSERT_NO_MSG", "static_assert", "FW_ASSERT", "MXC_ASSERT"]
 sends = ["send", "tx", "transmit", "encode", "build", "create", "make", "print", "format", "write", "reply", "respond"]
+payload = ["buf", "buffer", "data", "payload", "p", "pdata", "in", "bytes", "body", "blob", "value"]
+receives = ["on", "handle", "handler", "recv", "receive", "received", "rx", "parse", "process", "callback", "cb", "isr"]
 packet = ["pkt", "packet", "msg", "message", "frame", "request", "req", "command", "rx", "rxbuf", "report"]
 
 [regions]
 # Matched against the macro or variable a flash address was written with.
 staging = ["*STAG*", "*SECONDARY*", "*DOWNLOAD*", "*TEMP*", "*SCRATCH*", "*CANDIDATE*", "*PENDING*"]
 external = ["*EXT*", "*QSPI*", "*XSPI*", "*SDCARD*", "*SPIFLASH*", "*SPI_FLASH*"]
-boot = ["*APP*", "*FW*", "*FIRMWARE*", "*IMAGE*", "*BOOT*", "*SLOT*", "*EXEC*", "*PRIMARY*", "*KERNEL*", "*PROGRAM*"]
+boot = ["*APP*", "*FW*", "*FIRMWARE*", "*IMAGE*", "*BOOT*", "*SLOT*", "*EXEC*", "*PRIMARY*", "*KERNEL*", "*PROGRAM*", "*PLUGIN*", "*CODE*", "*OVERLAY*"]
 
 [mmio]
 # Reads of these registers return bytes from outside the chip.
@@ -643,6 +645,7 @@ names = ["tc_ccm_config"]
 kind = "set_key"
 ctx = 0
 nonce = 2
+tag_len = 4
 
 [[api]]
 names = ["tc_ccm_generation_encryption"]
@@ -720,9 +723,16 @@ kind = "key_load"
 out = 2
 
 [[api]]
-names = ["tc_hmac_prng_generate", "tc_ctr_prng_generate"]
+names = ["tc_hmac_prng_generate"]
 kind = "rng"
 out = 0
+can_fail = true
+
+[[api]]
+names = ["tc_ctr_prng_generate"]
+kind = "rng"
+out = 3
+can_fail = true
 
 [[api]]
 names = ["default_CSPRNG"]
@@ -971,7 +981,7 @@ in = 2
 len = 3
 
 [[api]]
-names = ["esp_fill_random", "sys_csrand_get", "getrandom", "arc4random_buf", "rng_get_bytes"]
+names = ["esp_fill_random", "arc4random_buf", "rng_get_bytes"]
 kind = "rng"
 out = 0
 
@@ -1068,7 +1078,7 @@ kind = "log"
 format = 1
 
 [[api]]
-names = ["puts", "putchar", "print_hex", "print_hex_debug", "print_hex_error", "print_hex_info", "ESP_LOGI", "ESP_LOGD", "ESP_LOGW", "ESP_LOGE", "LOG_DBG", "LOG_INF", "LOG_ERR", "LOG_WRN", "ESP_LOG_BUFFER_HEX", "BOOT_LOG_INF", "BOOT_LOG_DBG", "BOOT_LOG_ERR", "BOOT_LOG_WRN", "hexdump", "hex_dump", "dump_hex"]
+names = ["puts", "putchar", "print_hex", "print_hex_debug", "print_hex_error", "print_hex_info", "ESP_LOG_BUFFER_HEX", "hexdump", "hex_dump", "dump_hex"]
 kind = "log"
 
 [[api]]
@@ -1669,19 +1679,134 @@ names = ["atoi", "atol", "strtol", "strtoul", "strtoull", "strtoumax"]
 kind = "parse"
 in = 0
 
+# Generators and seeds
+[[api]]
+names = ["sys_csrand_get", "getrandom", "bt_rand"]
+kind = "rng"
+out = 0
+can_fail = true
+
+[[api]]
+names = ["br_hmac_drbg_init"]
+kind = "seed"
+in = 2
+
+[[api]]
+names = ["br_hmac_drbg_update", "tc_hmac_prng_reseed"]
+kind = "seed"
+in = 1
+
+# The bare block cipher
+[[api]]
+names = ["mbedtls_aes_crypt_ecb"]
+kind = "block"
+in = 2
+out = 3
+
+[[api]]
+names = ["esp_aes_crypt_ecb"]
+kind = "block"
+in = 2
+out = 3
+
+[[api]]
+names = ["tc_aes_encrypt"]
+kind = "block"
+out = 0
+in = 1
+
+[[api]]
+names = ["wc_AesEncryptDirect", "wc_AesDecryptDirect"]
+kind = "block"
+out = 1
+in = 2
+
+[[api]]
+names = ["AES_ECB_encrypt"]
+kind = "block"
+in = 1
+out = 1
+
+# BearSSL modes, one name per implementation
+[[api]]
+names = ["br_aes_ct64_ctr_run"]
+kind = "stream"
+key = 0
+nonce = 1
+in = 3
+out = 3
+len = 4
+
+[[api]]
+names = ["br_aes_big_cbcenc_run", "br_aes_small_cbcenc_run", "br_aes_ct_cbcenc_run", "br_aes_ct64_cbcenc_run"]
+kind = "encrypt"
+nonce = 1
+in = 2
+out = 2
+len = 3
+updates_nonce = true
+
+[[api]]
+names = ["br_aes_big_cbcdec_run", "br_aes_small_cbcdec_run", "br_aes_ct_cbcdec_run", "br_aes_ct64_cbcdec_run"]
+kind = "decrypt"
+nonce = 1
+in = 2
+out = 2
+len = 3
+
+[[api]]
+names = ["br_aes_ct64_ctr_init", "br_aes_big_cbcenc_init", "br_aes_ct_cbcenc_init", "br_aes_big_cbcdec_init", "br_aes_ct_cbcdec_init"]
+kind = "set_key"
+ctx = 0
+key = 1
+
+# Settings that survive a reset
+[[api]]
+names = ["nvs_get_blob", "nvs_get_str", "nvs_get_u8", "nvs_get_u16", "nvs_get_u32", "nvs_get_u64", "nvs_read"]
+kind = "stored"
+out = 2
+
+# Password hashing, one call at a time
+[[api]]
+names = ["psa_key_derivation_input_integer"]
+kind = "cost"
+iterations = 2
+
+# Searching in text
+[[api]]
+names = ["strchr", "strrchr", "strstr", "memchr", "strpbrk"]
+kind = "find"
+in = 0
+
+# Logging macros and functions, by where the format is
+[[api]]
+names = ["LOG_ERR", "LOG_WRN", "LOG_INF", "LOG_DBG", "BOOT_LOG_ERR", "BOOT_LOG_WRN", "BOOT_LOG_INF", "BOOT_LOG_DBG", "NRF_LOG_ERROR", "NRF_LOG_WARNING", "NRF_LOG_INFO", "NRF_LOG_DEBUG", "xil_printf", "tfp_printf"]
+kind = "log"
+format = 0
+
+[[api]]
+names = ["ESP_LOGE", "ESP_LOGW", "ESP_LOGI", "ESP_LOGD", "ESP_LOGV"]
+kind = "log"
+format = 1
+
+[[api]]
+names = ["esp_log_write"]
+kind = "log"
+format = 2
+
 
 [[guess]]
-names = ["*uart*write*", "*uart*send*", "*uart*tx*", "*uart*put*", "*spi*write*", "*radio*send*", "*radio*tx*", "*usb*write*", "*usb*send*", "send_packet", "send_message", "send_response", "lora_send*", "*_transmit"]
+names = ["*uart*write*", "*uart*send*", "*uart*tx*", "*uart*put*", "*spi*write*", "*radio*send*", "*radio*tx*", "*usb*write*", "*usb*send*", "send_packet", "send_message", "send_response", "lora_send*", "*_transmit", "net_send*", "sock_send*", "*ble*send*", "*can*send*", "*link*send*", "radio_put*"]
 kind = "send"
 
 [[guess]]
-names = ["*uart*read*", "*uart*get*", "*uart*recv*", "*uart*receive*", "*uart*rx*", "*radio*recv*", "*radio*receive*", "*radio*read*", "*radio*rx*", "*usb*read*", "*usb*recv*", "*usb*receive*", "*lora*recv*", "*lora*receive*", "*can*receive*", "*can_recv*", "*i2c*receive*", "*i2c*recv*", "*serial*read*", "*serial*recv*", "receive_packet", "recv_packet", "read_packet", "receive_message", "recv_message", "read_bytes", "recv_bytes", "receive_bytes"]
+names = ["*uart*read*", "*uart*get*", "*uart*recv*", "*uart*receive*", "*uart*rx*", "*radio*recv*", "*radio*receive*", "*radio*read*", "*radio*rx*", "*usb*read*", "*usb*recv*", "*usb*receive*", "*lora*recv*", "*lora*receive*", "*can*receive*", "*can_recv*", "*i2c*receive*", "*i2c*recv*", "*serial*read*", "*serial*recv*", "receive_packet", "recv_packet", "read_packet", "receive_message", "recv_message", "read_bytes", "recv_bytes", "receive_bytes", "*readline*", "*read_line*", "*getline*", "*get_line*", "*console*read*", "*net_recv*", "*sock*recv*", "*ble*recv*", "*modem*read*"]
 kind = "source"
 what = "outside"
 out = "*"
 
 [[guess]]
-names = ["*ext*flash*read*", "*qspi*read*", "*spi*flash*read*", "*sdcard*read*"]
+names = ["*ext*flash*read*", "*qspi*read*", "*spi*flash*read*", "*sdcard*read*", "*nor_read*", "*norflash*read*", "*w25q*read*", "*mx25*read*", "*at45*read*"]
 kind = "flash_read"
 external = true
 
@@ -1722,6 +1847,11 @@ out = "*"
 names = ["*load_key*", "*read_key*", "*get_key*", "*fetch_key*", "*derive_key*"]
 kind = "key_load"
 out = "*"
+
+[[guess]]
+names = ["*_ticks", "*get_tick*", "*gettick*", "*millis*", "*uptime*", "*cycle_count*", "*systick*"]
+except = ["*to_ticks*", "*init*", "*config*", "*set*"]
+kind = "time"
 
 [[guess]]
 names = ["*hexdump*", "*hex_dump*", "*log_*", "*debug_print*", "*print_hex*", "*dbg_print*"]

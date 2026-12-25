@@ -80,13 +80,13 @@ static uint32_t read_length(void) {
 }
 
 static void store(uint8_t *dst, const uint8_t *src, uint32_t n) {
-    memcpy(dst, src, n); // expect: tainted-length
+    memcpy(dst, src, n);
 }
 
 void bad_across_functions(void) {
     uint8_t cfg[64];
     uint32_t n = read_length();
-    store(cfg, rx, n);
+    store(cfg, rx, n); // expect: tainted-length
     use(cfg);
 }
 

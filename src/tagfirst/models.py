@@ -6,6 +6,7 @@ from .apis import Spec, words
 from .ctype import CType
 from .domain import (ABSENT_FACT, NONE, UNKNOWN, Case, Origin, Ptr, State, Step, Value,
                      join_values, number)
+from . import ir
 from .ir import Call, Pos, show
 
 FAIL_NONZERO = (Case(-(1 << 31), -1), Case(1, (1 << 31) - 1))
@@ -30,6 +31,8 @@ class Models:
     def __init__(self, engine):
         self.engine = engine
         self.heap: dict[tuple, frozenset] = {}
+        self.measured: dict[str, frozenset] = {}  # which string a length came from
+        self.iv_from: dict[tuple, tuple] = {}
 
     # Data from outside
 
@@ -89,7 +92,7 @@ class Models:
                 e.consumed |= v.checks
         if spec.weak:
             e.rules.weak(ins, spec.weak)
-        e.rules.tag_length(ins, self.arg(args, spec.tag_len))
+        e.rules.tag_length(ins, self.arg(args, spec.tag_len), self.arg(ins.args, spec.tag_len))
         return getattr(self, "do_" + spec.kind)(spec, ins, args, st)
 
     def fill_in(self, guess: Spec, summary, ins: Call, args: list[Value], st: State) -> State | None:
@@ -148,7 +151,7 @@ class Models:
     def _flash_args(self, spec, ins, args, data: str):
         addr, buf, size = spec.addr, spec.get(data), spec.len
         if addr is None:
-            addr = next((i for i, v in enumerate(args) if v.region), None)
+            addr = next((i for i, v in enumerate(args) if v.region and v.region[0] != "#"), None)
             if addr is None:
                 addr = next((i for i, a in enumerate(ins.args) if a.type.kind == "int"), 0)
             ptrs = [i for i in self.pointers(ins, writable=data == "out") if i != addr]
@@ -158,7 +161,7 @@ class Models:
 
     def _region(self, spec, args, addr) -> str:
         v = self.arg(args, addr)
-        if v is not None and v.region:
+        if v is not None and v.region and v.region[0] != "#":
             return v.region
         return "external flash" if spec.external else "?"
 
@@ -188,14 +191,14 @@ class Models:
         addr, buf, _ = self._flash_args(spec, ins, args, "in")
         src = self.arg(args, buf)
         data = self.engine.pointee(src, st) if src is not None else UNKNOWN
-        self.program(ins, self._region(spec, args, addr), data, st)
+        self.program(ins, self._region(spec, args, addr), data, st, self.arg(ins.args, addr))
         return self.ret(ins, UNKNOWN, st)
 
-    def program(self, ins, region: str, data: Value, st: State) -> None:
+    def program(self, ins, region: str, data: Value, st: State, addr=None) -> None:
         """Flash at region now holds data, from any call or memcpy that puts it there."""
         e = self.engine
         self.engine.frame.kinds.add("flash_write")
-        e.rules.flash_write(ins, region, data, st)
+        e.rules.flash_write(ins, region, data, st, addr)
         if region == "?":
             return  # an address we cannot name must not mix with other unnamed ones
         if st.fact("!vercheck"):
@@ -241,6 +244,7 @@ class Models:
         if nonce is not None and nonce.ptrs and spec.ctx is not None:
             # Whether this repeats a nonce depends on what the context does next.
             for p in self.engine.targets(args[spec.ctx]):
+                self.iv_from[p.loc] = self.engine.frame.fn.name, ins.args[spec.nonce]
                 st.put((*p.loc, "$iv"), Value(ptrs=nonce.ptrs, region=show(ins.args[spec.nonce]).lstrip("&")))
                 counter = self.arg(args, spec.counter)
                 if counter is not None and counter.exact is None:
@@ -256,7 +260,9 @@ class Models:
             if iv is None or not iv.ptrs:
                 continue
             for q in sorted(iv.ptrs, key=repr):
-                e.rules.nonce(ins, None, e.content(q, st), p.loc, True, name=iv.region or "")
+                where, expr = self.iv_from.get(p.loc, ("", None))
+                e.rules.nonce(ins, None, e.content(q, st), p.loc, True, name=iv.region or "",
+                              blame=expr if where == e.frame.fn.name else None)
                 for path, cell in st.tree(q.loc):
                     st.put((*q.loc, *path), cell.but(used=cell.used | {(ins.pos, p.loc)}))
             st.put(loc, UNKNOWN)
@@ -327,14 +333,17 @@ class Models:
     # Digests. A digest remembers which outside bytes went into it, so that checking
     # the digest counts as checking those bytes.
 
+    def _guessable(self, ins: Call, spec: Spec) -> bool:
+        return any(self.engine.apis.is_a("low_entropy", n) for n in ir.names_in(ins.args[spec["in"]]))
+
     @staticmethod
-    def _absorb(v: Value) -> Value:
-        weak = v.const or v.labels & {"UID", "TIME", "PIN", "WEAKRNG"} or (v.taint and "SECRET" not in v.labels)
+    def _absorb(v: Value, guessable: bool = False) -> Value:
+        weak = guessable or v.const or v.labels & {"UID", "TIME", "PIN", "WEAKRNG"} or (v.taint and "SECRET" not in v.labels)
         return Value(hashed=v.taint | v.hashed, origin=v.origin, trace=v.trace,
                      labels=(v.labels & {"FROMFLASH", "UID", "PIN", "MACCTX"}) | {"WEAKIN" if weak else "STRONGIN"})
 
     def do_hash(self, spec, ins, args, st):
-        data = self._absorb(self.engine.pointee(args[spec["in"]], st))
+        data = self._absorb(self.engine.pointee(args[spec["in"]], st), self._guessable(ins, spec))
         digest = self._digest(data, ins)
         if spec.collides:
             digest = digest.but(labels=digest.labels | {"WEAKHASH"})
@@ -343,7 +352,7 @@ class Models:
 
     def do_hash_update(self, spec, ins, args, st):
         e = self.engine
-        data = self._absorb(e.pointee(args[spec["in"]], st))
+        data = self._absorb(e.pointee(args[spec["in"]], st), self._guessable(ins, spec))
         old = e.pointee(args[spec.ctx], st)
         out = Value(hashed=old.hashed | data.hashed, origin=old.origin | data.origin,
                     labels=old.labels | data.labels, trace=old.trace or data.trace)
@@ -405,7 +414,8 @@ class Models:
             old = st.get(("!clean", o)) or ABSENT_FACT
             if old != number(1):
                 facts.append((("!clean", o), number(1), old))
-            st.put(("!verified", o), number(1))
+            st.put(("!verified", o), Value(1, 1, checks=frozenset([ins.pos])))
+        st.put(("!tested",), ABSENT_FACT)
         facts = tuple(facts)
         checks = frozenset([ins.pos])
         if ok == "unknown":
@@ -435,7 +445,7 @@ class Models:
     def do_compare(self, spec, ins, args, st):
         e = self.engine
         a, b = e.pointee(args[spec.a], st), e.pointee(args[spec.b], st)
-        e.rules.compare(spec, ins, a, b)
+        e.rules.compare(spec, ins, a, b, (args[spec.a].region, args[spec.b].region))
         ids = NONE
         for mine, other in ((a, b), (b, a)):
             if "MAC" in mine.labels or ("HASH" in mine.labels and not other.taint):
@@ -443,7 +453,7 @@ class Models:
         if "WEAKHASH" in a.labels | b.labels and ids:
             e.rules.weak(ins, "decides on a hash with known collisions")
         if "MAC" in a.labels | b.labels:
-            e.rules.tag_length(ins, self.arg(args, spec.len))
+            e.rules.tag_length(ins, self.arg(args, spec.len), self.arg(ins.args, spec.len))
         if ids or "MAC" in a.labels | b.labels:
             e.rules.saw("check", ins.pos, f"{ins.name}() on a computed tag or digest")
             data = a if a.hashed else b
@@ -458,7 +468,7 @@ class Models:
         e.rules.key(ins, ins.args[spec["in"]], secret, st, through_kdf=True)
         rounds = self.arg(args, spec.iterations)
         if rounds is not None:
-            e.rules.iterations(ins, rounds)
+            e.rules.iterations(ins, rounds, ins.args[spec.iterations])
         self.fill(args[spec.out], Value(labels=frozenset(["SECRET"]), trace=(
             Step(ins.pos, f"key derived by {ins.name}()"),)), st)
         return self.ret(ins, UNKNOWN, st)
@@ -481,6 +491,37 @@ class Models:
             return self.ret(ins, Value(checks=frozenset([ins.pos])), after)
         return after
 
+    def do_block(self, spec, ins, args, st):
+        """One block through the bare cipher, the building block of every mode."""
+        self.engine.rules.block_by_block(ins, args[spec["in"]], args[spec.out])
+        self.fill(args[spec.out], UNKNOWN, st)
+        return self.ret(ins, UNKNOWN, st)
+
+    def do_seed(self, spec, ins, args, st):
+        """A generator is as unpredictable as what it was started with."""
+        v = self.engine.pointee(args[spec["in"]], st)
+        if not args[spec["in"]].ptrs:
+            return self.ret(ins, UNKNOWN, st)
+        if v.labels & {"TIME", "WEAKRNG", "UID"} and not v.labels & {"RNG", "SECRET", "STORED", "FROMFLASH"} or v.const:
+            self.engine.rules.weak_seed(ins, ins.args[spec["in"]], v)
+        return self.ret(ins, UNKNOWN, st)
+
+    @property
+    def do_stored(self):
+        return self._produce("STORED", "read from settings by {}()")
+
+    def do_cost(self, spec, ins, args, st):
+        rounds = self.arg(args, spec.iterations)
+        if rounds is not None:
+            self.engine.rules.iterations(ins, rounds, ins.args[spec.iterations])
+        return self.ret(ins, UNKNOWN, st)
+
+    def do_find(self, spec, ins, args, st):
+        """strchr and friends return a pointer somewhere into the buffer they were given."""
+        v = args[spec["in"]]
+        return self.ret(ins, v.but(ptrs=frozenset(Ptr(p.loc) if p.off is None else Ptr(p.loc, None) for p in v.ptrs),
+                                   region=None, lo=None, hi=None, cases=()), st)
+
     @property
     def do_weak_rng(self):
         return self._produce("WEAKRNG", "{}() is a predictable generator")
@@ -502,7 +543,7 @@ class Models:
     def do_wipe(self, spec, ins, args, st):
         for i in self.pointers(ins) if spec.out == "*" else [spec.out]:
             for p in self.engine.targets(args[i]):
-                st.replace_tree(p.loc, Value(0, 0, const=True))
+                st.replace_tree(p.loc, Value(0, 0))
         return self.ret(ins, UNKNOWN, st)
 
     def do_memset(self, spec, ins, args, st):
@@ -554,7 +595,7 @@ class Models:
     def do_strcopy(self, spec, ins, args, st):
         e = self.engine
         src = e.pointee(args[spec["in"]], st)
-        e.rules.string_copy(ins, args[spec.out], args[spec["in"]], src)
+        e.rules.string_copy(ins, args[spec.out], args[spec["in"]], src, st)
         self.move(ins, ins.args[spec.out], args[spec.out], args[spec["in"]], None, st)
         return self.ret(ins, args[spec.out], st)
 
@@ -565,7 +606,7 @@ class Models:
             if spec.unbounded:
                 for v in args[spec.format + 1:]:
                     if v.ptrs:
-                        e.rules.string_copy(ins, args[spec.out], v, e.pointee(v, st))
+                        e.rules.string_copy(ins, args[spec.out], v, e.pointee(v, st), st)
         return e.unknown_call(ins, args, st)
 
     def do_parse(self, spec, ins, args, st):
@@ -578,8 +619,10 @@ class Models:
         src = self.engine.pointee(args[spec["in"]], st)
         room = [self.engine.whole(p) for p in self.engine.targets(args[spec["in"]])]
         hi = max(room) if room and None not in room else None
+        mark = f"#strlen {len(self.measured)}"
+        self.measured[mark] = args[spec["in"]].ptrs
         return self.ret(ins, Value(0, hi, capped=hi is not None, taint=src.taint, origin=src.origin,
-                                   trace=src.trace), st)
+                                   trace=src.trace, region=mark), st)
 
     def do_alloc(self, spec, ins, args, st):
         size = args[spec.len]
@@ -618,11 +661,12 @@ class Models:
         return self.ret(ins, UNKNOWN, st)
 
     def do_boot(self, spec, ins, args, st):
-        return self.boot(ins, args[spec.addr] if spec.addr is not None and args else UNKNOWN, st)
+        at = spec.addr is not None and args
+        return self.boot(ins, args[spec.addr] if at else UNKNOWN, st, ins.args[spec.addr] if at else None)
 
-    def boot(self, ins, target: Value, st: State) -> State:
+    def boot(self, ins, target: Value, st: State, addr=None) -> State:
         self.engine.frame.kinds.add("boot")
-        self.engine.rules.boot(ins, target, st)
+        self.engine.rules.boot(ins, target, st, addr)
         return self.ret(ins, UNKNOWN, st)
 
     def do_halt(self, spec, ins, args, st):

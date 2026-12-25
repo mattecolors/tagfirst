@@ -12,7 +12,7 @@ KINDS = {
     "source", "flash_read", "flash_write", "decrypt", "encrypt", "stream", "verify", "set_key",
     "hash", "hash_update", "hash_final", "mac", "mac_update", "mac_final", "compare", "kdf",
     "rng", "weak_rng", "time", "uid", "wipe", "memset", "copy", "strcopy", "alloc", "send",
-    "log", "boot", "key_load", "halt", "pass", "pure", "strlen", "sprint", "parse",
+    "log", "boot", "key_load", "halt", "pass", "pure", "strlen", "sprint", "parse", "seed", "stored", "cost", "find", "block",
 }
 
 

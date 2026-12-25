@@ -16,13 +16,13 @@ static int frame_get(frame_t *f) {
 }
 
 static void put(uint8_t *to, const uint8_t *from, size_t n) {
-    memcpy(to, from, n); // expect: tainted-length
+    memcpy(to, from, n);
 }
 
 void bad_copy_in_helper(void) {
     if (frame_get(&rx) != 0)
         return;
-    put(telemetry, rx.payload, rx.size);
+    put(telemetry, rx.payload, rx.size); // expect: tainted-length
 }
 
 void bad_checked_against_wrong_buffer(void) {

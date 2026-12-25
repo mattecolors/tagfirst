@@ -195,7 +195,9 @@ class Function:
     globals_used: set[str] = field(default_factory=set)
     callees: set[str] = field(default_factory=set)
     params_assigned: set[str] = field(default_factory=set)
+    aliases: dict[str, str] = field(default_factory=dict)  # local -> the parameter it is another name for
     has_asm: bool = False
+    clears: tuple[int, bool] | None = None  # which parameter it fills with zeros, and if the compiler must keep that
 
 
 def walk(e):
@@ -247,6 +249,19 @@ def names_in(e) -> list[str]:
     return out
 
 
+def handed_in(e) -> str | None:
+    """The variable whose value e is, give or take an offset or a cast."""
+    while True:
+        if isinstance(e, Cast):
+            e = e.a
+        elif isinstance(e, Bin) and e.op in ("+", "-"):
+            e = e.a if e.a.type.is_pointer or isinstance(e.b, Const) or not e.b.type.is_pointer else e.b
+        elif isinstance(e, Addr) and isinstance(e.of, Deref):
+            e = e.of.ptr
+        else:
+            return e.obj if isinstance(e, Var) else None
+
+
 def show(e) -> str:
     if isinstance(e, Const):
         return e.name or str(e.value)
@@ -262,6 +277,8 @@ def show(e) -> str:
         return f"{show(e.ptr)}[{show(e.index)}]" if e.index is not None else f"*{show(e.ptr)}"
     if isinstance(e, Addr):
         return f"&{show(e.of)}"
+    if isinstance(e, Bin) and e.op == "min":
+        return f"min({show(e.a)}, {show(e.b)})"
     if isinstance(e, Bin):
         return f"{show(e.a)} {e.op} {show(e.b)}"
     if isinstance(e, Un):

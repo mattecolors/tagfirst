@@ -87,6 +87,7 @@ class Value:
     hashed: frozenset = NONE  # outside bytes summarised by this digest or MAC
     labels: frozenset = NONE
     const: bool = False  # fixed at compile time
+    still: bool = False  # may not be known, but nothing in the program ever changes it
     ptrs: frozenset = NONE
     region: str | None = None
     used: frozenset = NONE  # encryptions that already consumed this nonce
@@ -98,7 +99,7 @@ class Value:
     def __hash__(self) -> int:
         h = self.__dict__.get("_hash")
         if h is None:
-            h = hash((self.lo, self.hi, self.capped, self.taint, self.hashed, self.labels, self.const,
+            h = hash((self.lo, self.hi, self.capped, self.taint, self.hashed, self.labels, self.const, self.still,
                       self.ptrs, self.region, self.used, self.checks, self.cases))
             object.__setattr__(self, "_hash", h)
         return h
@@ -174,7 +175,8 @@ def join_values(a: Value, b: Value) -> Value:
         lo=low(a.lo, b.lo), hi=high(a.hi, b.hi),
         capped=(a.capped or not a.taint) and (b.capped or not b.taint),
         taint=both(a.taint, b.taint), origin=both(a.origin, b.origin), hashed=both(a.hashed, b.hashed),
-        labels=both(a.labels, b.labels), const=a.const and b.const, ptrs=both(a.ptrs, b.ptrs),
+        labels=both(a.labels, b.labels), const=a.const and b.const,
+        still=(a.const or a.still) and (b.const or b.still), ptrs=both(a.ptrs, b.ptrs),
         region=a.region if a.region == b.region or b.region is None else b.region if a.region is None else None,
         used=both(a.used, b.used), checks=both(a.checks, b.checks), cases=(),
         lit=a.lit if a.lit == b.lit else None, trace=source.trace)
@@ -238,7 +240,7 @@ def _missing(st: State, loc: Loc, other: Value) -> Value:
     from_parent = inherited(st, loc)
     if from_parent is not None:
         return from_parent
-    return other.but(lo=None, hi=None, const=False, cases=(), used=NONE, region=None, lit=None)
+    return other.but(lo=None, hi=None, const=False, still=False, cases=(), used=NONE, region=None, lit=None)
 
 
 def inherited(st: State, loc: Loc) -> Value | None:

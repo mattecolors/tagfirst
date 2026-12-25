@@ -39,15 +39,24 @@ def labels(folder: Path) -> set[tuple[str, int, str]]:
     return found
 
 
+def functions(folder: Path) -> dict[str, list[int]]:
+    """The lines on which functions start, by file."""
+    start = re.compile(r"^(?!typedef|struct .*;)[A-Za-z_].*\([^;]*$")
+    return {p.relative_to(ROOT).as_posix(): [n for n, line in enumerate(p.read_text().splitlines(), 1) if start.match(line)]
+            for p in folder.rglob("*.c")}
+
+
 def negatives(folder: Path) -> int:
     return sum(len(re.findall(r"^[\w \*]*\bok_\w+\(", p.read_text(), re.M)) for p in folder.rglob("*.c"))
 
 
-def scan(folder: Path) -> set[tuple[str, int, str]]:
-    found = set()
+def scan(folder: Path) -> dict[tuple[str, int, str], set[int]]:
+    """Each finding, with every line of the same file that its explanation goes through."""
+    found: dict = {}
     for unit in units(folder):
         for f in Engine(Project([unit], root=ROOT), Apis()).run():
-            found.add((f.pos.file, f.pos.line, f.rule))
+            path = {s.pos.line for s in f.steps if s.pos.file == f.pos.file} | {f.pos.line}
+            found.setdefault((f.pos.file, f.pos.line, f.rule), set()).update(path)
     return found
 
 
@@ -77,7 +86,24 @@ def compare(want: set, got: set) -> dict:
 
 
 def score(folder: Path) -> dict:
-    return compare(labels(folder), scan(folder)) | {"negatives": negatives(folder)}
+    want, got = labels(folder), scan(folder)
+    spans = functions(folder)
+
+    def home(file, line):
+        return max((n for n in spans[file] if n <= line), default=0)
+    # By function: the right rule, on a path that goes through the right function.
+    homes = {(file, home(file, n), rule) for file, n, rule in want}
+    through = {k: {(k[0], home(k[0], n), k[2]) for n in path} for k, path in got.items()}
+    by_function = {"found": len(homes & set().union(*through.values())), "of": len(homes),
+                   "wrong": sum(not t & homes for t in through.values())}
+    # The strict count asks for the exact line. Where the mistake is made and where it bites
+    # are often two lines, so also count findings whose explanation passes through the label.
+    named = {(file, n, rule) for (file, _, rule), path in got.items() for n in path}
+    near = [k for k, path in got.items() if any((k[0], n, k[2]) in want for n in path)]
+    loose = {"found": len(want & named), "missed": len(want - named), "wrong": len(got) - len(near)}
+    return compare(want, set(got)) | {"negatives": negatives(folder), "on_path": loose, "by_function": by_function,
+                                      "missed_on_path": sorted(want - named),
+                                      "wrong_on_path": sorted(set(got) - set(near))}
 
 
 def ratio(a: int, b: int) -> str:
@@ -104,6 +130,11 @@ def main() -> None:
     if args.range:
         print(f"findings on the fixed variant: {len(result['fixed_variant_findings'])}")
     else:
+        near = result["on_path"]
+        print(f"counting a label anywhere on the reported path: {near['found']} found, {near['missed']} missed, "
+              f"{near['wrong']} wrong")
+        f = result["by_function"]
+        print(f"counting by function: {f['found']} of {f['of']} found, {f['wrong']} wrong")
         print(f"negative cases (ok_ functions): {result['negatives']}")
     for name in ("missed", "extra"):
         for file, line, rule in result[name]:

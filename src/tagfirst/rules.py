@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from collections import Counter
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from . import ir
 from .apis import words
@@ -88,6 +88,11 @@ MIN_ITERATIONS = 10_000
 TEST_CODE = re.compile(r"(^|[/_\-])(tests?|unittests?|testing|fuzz)([/_.\-]|$)", re.I)
 PASSWORD = frozenset(("password", "passwd", "passphrase", "passcode", "pwd", "pin"))
 MIN_TAG = 8
+CLOCKISH = frozenset(("time", "start", "started", "last", "expiry", "expires", "deadline", "timeout", "tick", "ticks", "ms", "session"))
+CODE = frozenset(("update", "firmware", "image", "install", "fw", "app", "upgrade", "ota", "bootloader", "package"))
+NOT_CODE = frozenset(("cfg", "config", "configuration", "settings", "setting", "param", "params", "log", "logs", "key", "keys",
+                      "ver", "version", "counter", "cal", "calibration", "nvs", "user", "cert"))
+LENGTH = frozenset(("len", "length", "size", "sz", "n", "nbytes", "count", "cnt", "offset", "off"))
 ACTS = {"flash_write", "boot", "send", "log"}
 
 
@@ -103,6 +108,9 @@ class Finding:
     # Innermost read sites of the data involved, used to spot two reports of one bug.
     data: frozenset = NONE
     severity: str = ""
+    # Parameters that carry the mistake. A helper that copies what it is told to is not
+    # where to look; the call that told it is.
+    passed: tuple = ()
 
     def __post_init__(self) -> None:
         self.severity = self.severity or RULES[self.rule].severity
@@ -119,11 +127,13 @@ class Rules:
         self.key_sinks: set[str] = set()
         self.verified_later: set[Pos] = set()
         self.seen: dict[tuple[str, Pos], str] = {}
+        self.field_tops: dict[tuple, int | None] = {}  # the largest value each function stores in a field
+        self.trips: dict[tuple[str, int], Expr] = {}  # what decides how often a loop runs
 
     # Reporting
 
     def report(self, rule: str, pos: Pos, message: str, value: Value | None = None,
-               note: str = "", cwe: int = 0, data: frozenset = NONE, **extra) -> None:
+               note: str = "", cwe: int = 0, data: frozenset = NONE, blame: tuple = (), **extra) -> None:
         frame = self.e.frame
         if not frame.final:
             return
@@ -131,7 +141,36 @@ class Rules:
         if note:
             steps.append(Step(pos, note))
         frame.findings.append(Finding(rule, pos, frame.fn.name, message, steps, cwe or RULES[rule].cwe,
-                                      extra, frozenset(o.site[-1] for o in data)))
+                                      extra, frozenset(o.site[-1] for o in data), passed=self.passed_in(*blame)))
+
+    def passed_in(self, *exprs) -> tuple:
+        """The parameters behind these expressions, or nothing if any of them is not from a parameter."""
+        fn = self.e.frame.fn
+        params = {p.obj for p in fn.params}
+        out = []
+        for e in exprs:
+            obj = ir.handed_in(e) if e is not None else None
+            obj = obj if obj in params else fn.aliases.get(obj)
+            if not obj:
+                return ()
+            out.append(obj)
+        return tuple(dict.fromkeys(out))
+
+    def lift(self, f: Finding, fn: ir.Function, ins: Call) -> Finding:
+        """The same finding, seen from the call that handed over the bad value."""
+        index = {p.obj: i for i, p in enumerate(fn.params)}
+        args = [ins.args[index[p]] for p in f.passed if index.get(p, 99) < len(ins.args)]
+        if len(args) != len(f.passed):
+            return f
+        message = f.message
+        for p, a in zip(f.passed, args):
+            message = re.sub(rf"\b{re.escape(p.rsplit('::', 1)[-1])}\b", lambda _, a=a: show(a).lstrip("&"), message, count=1)
+        through = f"through {fn.name}()"
+        if "through " not in message:
+            message += f", {through}"
+        return replace(f, pos=ins.pos, function=self.e.frame.fn.name, message=message, extra=dict(f.extra),
+                       passed=self.passed_in(*args), steps=[*f.steps, Step(ins.pos, f"{fn.name}() is called here")]
+                       if not any(s.pos.line == ins.pos.line and s.pos.file == ins.pos.file for s in f.steps) else f.steps)
 
     def saw(self, kind: str, pos: Pos, what: str) -> None:
         """Remember that something worth judging was recognised here, whatever the verdict."""
@@ -149,21 +188,27 @@ class Rules:
 
     # Nonces and keys
 
-    def nonce(self, ins: Call, expr: Expr | None, v: Value, owner, encrypting: bool, name: str = "") -> None:
+    def nonce(self, ins: Call, expr: Expr | None, v: Value, owner, encrypting: bool, name: str = "",
+              blame: Expr | None = None) -> None:
+        blame = blame or expr
         name = name or (show(expr).lstrip("&") if expr is not None else "the nonce set earlier")
         same_key = [p for p, k in v.used if k == owner or k is None or owner is None]
         if v.const:
             what = "all zero" if v.exact == 0 else "a compile-time constant"
             self.report("nonce-reuse", ins.pos, f"{name} is {what}, so every message uses the same nonce", v,
-                        f"used as the nonce in {ins.name}()", check="nonce")
+                        f"used as the nonce in {ins.name}()", check="nonce", blame=(blame,))
+        elif v.still:
+            self.report("nonce-reuse", ins.pos, f"{name} is put together only from things that never change", v,
+                        f"used as the nonce in {ins.name}()", check="nonce", blame=(blame,))
         elif same_key and encrypting:
             first = min(same_key, key=lambda p: (p.file, p.line))
             again = "each time round the loop" if first == ins.pos else f"already used at line {first.line}"
             self.report("nonce-reuse", ins.pos, f"{name} is not changed between encryptions ({again})", v,
-                        f"used as the nonce in {ins.name}()", check="nonce")
+                        f"used as the nonce in {ins.name}()", check="nonce", blame=(blame,))
         elif encrypting and "RAMCTR" in v.labels and not v.labels & {"RNG", "STORED", "FROMFLASH"}:
             self.report("nonce-reuse", ins.pos, f"{name} is built from a counter that restarts at every boot", v,
-                        f"used as the nonce in {ins.name}()", check="nonce")
+                        f"used as the nonce in {ins.name}()", check="nonce", blame=(blame,),
+                        beside=frozenset(x for x in v.labels if x[0] == "="))
         elif v.labels & {"WEAKRNG", "TIME"} and not v.labels & {"RNG"}:
             self._weak_random(ins.pos, name, v)
 
@@ -175,10 +220,10 @@ class Rules:
         name = show(expr).lstrip("&")
         for p in self.e.targets(self.e.eval(expr, st)):
             self.key_sinks.add(p.loc[0])
-        if v.const:
+        if v.const and not (v.exact == 0 and v.trace and "filled with a fixed byte" in v.trace[0].note):
             at = v.trace[0].pos if v.trace and v.trace[0].pos.line else ins.pos
-            self.report("hardcoded-key", at, f"{name} is a constant in the source and is used as a key", v,
-                        f"used as the key in {ins.name}()")
+            v = v.but(trace=(*v.trace, Step(ins.pos, f"used as the key in {ins.name}()")))
+            self.report("hardcoded-key", at, f"{name} is a constant in the source and is used as a key", v)
         elif through_kdf:
             return
         elif v.labels & {"WEAKRNG", "TIME"}:
@@ -187,12 +232,12 @@ class Rules:
             return  # the inside of a password hash is where a weak key is supposed to go
         elif v.labels & {"WEAKKDF", "UID"} or any(self.e.apis.is_a("low_entropy", n) for n in ir.names_in(expr)):
             self.report("weak-kdf", ins.pos, f"{name} comes from data that can be guessed or looked up", v,
-                        f"used as the key in {ins.name}()")
+                        f"used as the key in {ins.name}()", blame=(expr,))
 
-    def iterations(self, ins: Call, v: Value) -> None:
+    def iterations(self, ins: Call, v: Value, expr: Expr) -> None:
         if v.exact is not None and v.exact < MIN_ITERATIONS:
             self.report("weak-kdf", ins.pos, f"PBKDF2 runs only {v.exact} iterations", v,
-                        f"{ins.name}() with a low iteration count")
+                        f"{ins.name}() with a low iteration count", blame=(expr,))
 
     # Verification order
 
@@ -216,37 +261,44 @@ class Rules:
                 return info.region
         return None
 
-    def flash_write(self, ins: Call, region: str, data: Value, st: State) -> None:
+    def _sounds_like_code(self, addr: Expr | None) -> bool:
+        """The address has no name, so go by what the variables and the functions around it are called."""
+        named = frozenset().union(*map(words, ir.names_in(addr))) if addr is not None else NONE
+        around = frozenset().union(*(words(f.fn.name) for f in self.e.stack))
+        if named & CODE:
+            return not named & NOT_CODE
+        return bool(around & CODE) and not (named | around) & NOT_CODE
+
+    def flash_write(self, ins: Call, region: str, data: Value, st: State, addr: Expr | None = None) -> None:
         apis = self.e.apis
         if apis.region_is("staging", region):
             return
-        fn_words = {"update", "firmware", "image", "install", "fw", "app"}
-        installs = apis.region_is("boot", region) or (region == "?" and bool(words(self.e.frame.fn.name) & fn_words))
+        installs = apis.region_is("boot", region) or (region == "?" and self._sounds_like_code(addr))
         where = "flash" if region == "?" else region
         if installs and self._from_outside(data):
-            self.saw("install", ins.pos, f"{where} is programmed by {ins.name}()")
+            self.saw("install", ins.pos, f"{where} is programmed by {_by(ins)}")
         if data.taint:
             if installs or "PLAIN" in data.labels:
-                st.put(("!flashed", ins.pos), Value(1, 1, taint=data.taint, region=where, trace=(
-                    *data.trace, Step(ins.pos, f"programmed into {where} by {ins.name}()"))))
+                st.put(("!flashed", ins.pos, *self.passed_in(addr)), Value(1, 1, taint=data.taint, region=where, trace=(
+                    *data.trace, Step(ins.pos, f"programmed into {where} by {_by(ins)}"))))
             region_again = self._reread(data, st)
             if region_again and installs:
                 self.report("verify-toctou", ins.pos, f"{where} is filled from a second read of {region_again}, not the "
-                            "one that was verified", data, f"programmed into {where}", check="toctou", data=data.taint)
+                            "one that was verified", data, f"programmed into {where}", check="toctou", data=data.taint, blame=(addr,))
             elif "PLAIN" in data.labels:
                 self.report("unauth-crypto", ins.pos, f"decrypted data is stored in {where} with no check on it", data,
-                            f"programmed into {where}", check="tamper", data=data.taint, flash=True)
+                            f"programmed into {where}", check="tamper", data=data.taint, flash=True, blame=(addr,))
             elif installs:
                 self.report("unverified-image", ins.pos, f"{where} is programmed with data from "
                             f"{self._where_from(data)} that no check has passed", data, f"programmed into {where}",
-                            check="tamper", data=data.taint, flash=True)
+                            check="tamper", data=data.taint, flash=True, blame=(addr,))
         elif installs and self._from_outside(data):
-            self.version(ins, data, st, f"{where} is programmed")
+            self.version(ins, data, st, f"{where} is programmed", addr)
 
-    def boot(self, ins: Call, target: Value, st: State) -> None:
+    def boot(self, ins: Call, target: Value, st: State, addr: Expr | None = None) -> None:
         if target.taint:
             self.report("unverified-image", ins.pos, "jump target comes from outside", target, "control transfers here",
-                        check="tamper", data=target.taint)
+                        check="tamper", data=target.taint, blame=(addr,))
             return
         image = self.e.pointee(target, st)
         if image is target:
@@ -259,25 +311,26 @@ class Rules:
             region_again = self._reread(image, st)
             if region_again:
                 self.report("verify-toctou", ins.pos, f"boots a second read of {region_again}, not the one that was "
-                            "verified", image, "control transfers here", check="toctou", data=image.taint)
+                            "verified", image, "control transfers here", check="toctou", data=image.taint, blame=(addr,))
             else:
                 self.report("unverified-image", ins.pos, f"boots an image from {self._where_from(image)} on a path "
-                            "where no check has passed", image, "control transfers here", check="tamper", data=image.taint)
+                            "where no check has passed", image, "control transfers here", check="tamper", data=image.taint,
+                            blame=(addr,))
         elif self._from_outside(image) and "VERCHECKED" not in image.labels:
-            self.version(ins, image, st, "the image is booted")
+            self.version(ins, image, st, "the image is booted", addr)
 
-    def version(self, ins: Call, data: Value, st: State, what: str) -> None:
+    def version(self, ins: Call, data: Value, st: State, what: str, by: Expr | None = None) -> None:
         fact = st.get(("!vercheck",))
         if fact is not None and fact.lo == 1:
             if fact.taint:
                 self.report("rollback", ins.pos, f"{what} after a version check on a field the signature does not cover",
-                            Value(taint=fact.taint, trace=fact.trace), what, check="rollback")
+                            Value(taint=fact.taint, trace=fact.trace), what, check="rollback", blame=(by,))
             return
         if fact is not None and fact.hi == 1:
             message = f"{what} on a path that skips the version comparison"
         else:
             message = f"{what} and nothing has compared its version with the installed one"
-        self.report("rollback", ins.pos, message, data, what, check="rollback")
+        self.report("rollback", ins.pos, message, data, what, check="rollback", blame=(by,))
 
     def assumed(self, a: Expr, op: str, b: Expr, va: Value, vb: Value, st: State) -> None:
         """Called with the state on the side of a branch where `a op b` holds."""
@@ -328,7 +381,7 @@ class Rules:
 
     # Secrets
 
-    def compare(self, spec, ins: Call, a: Value, b: Value) -> None:
+    def compare(self, spec, ins: Call, a: Value, b: Value, regions: tuple = ()) -> None:
         if spec.ct:
             return
         ea, eb = ins.args[spec.a], ins.args[spec.b]
@@ -341,6 +394,8 @@ class Rules:
             reason = "a computed MAC"
         elif "SECRET" in a.labels | b.labels:
             reason = "key material"
+        elif any(r and apis.is_a("secret", r) and not {"public", "pub"} & words(r) for r in regions):
+            reason = next(r for r in regions if r and apis.is_a("secret", r))
         elif not literal and not a.const and not b.const:
             for e in (ea, eb):
                 name = next(iter(ir.names_in(e)), "")
@@ -363,9 +418,12 @@ class Rules:
         data = self.e.pointee(v, st)
         name = next(iter(ir.names_in(e)), "")
         named = self.e.apis.secret_name(name) and not data.const and not _dictionary_key(e, name)
+        if not named and not data.const and data.labels & {"MAC", "RNG", "HASH"}:
+            root = _root(e.of if isinstance(e, ir.Addr) else e)
+            named = root in self.key_sinks  # printed here, used as a key elsewhere
         if "SECRET" in data.labels or named:
             self.report("secret-logged", ins.pos, f"{show(e).lstrip('&')} is written to the debug output", data,
-                        f"printed by {ins.name}()")
+                        f"printed by {ins.name}()", blame=(e,))
 
     def sending(self, ins: Call, data: Value, st: State) -> None:
         if "CIPHER" in data.labels:
@@ -386,9 +444,11 @@ class Rules:
             if pos is None or not self.e.layout.holds_bytes(t):
                 continue  # a struct of pointers and sizes has no key bytes in it
             for v in cells.values():
-                if "SECRET" in v.labels and not v.const and not v.labels & {"UID", "TIME"}:
+                secret = "SECRET" in v.labels or (obj in self.key_sinks and v.labels & {"MAC", "RNG", "HASH"})
+                if secret and not v.const and not v.labels & {"UID", "TIME"}:
                     self.report("secret-not-wiped", pos, f"{name} still holds key material when {frame.fn.name}() returns",
-                                v, "", check="wipe")
+                                v.but(trace=(*v.trace, Step(ins.pos, "returns here"))) if ins is not None else v,
+                                check="wipe")
                     break
                 if "MEMSET" in v.labels and v.const:
                     self.report("secret-not-wiped", pos, f"{name} is cleared with memset just before it goes out of scope, "
@@ -413,7 +473,8 @@ class Rules:
             return
         name = show(size_expr)
         bare = _strip(size_expr)
-        extra = {"check": "length", "data": size.taint}
+        blame = (size_expr, dst_expr) if dst is not None else (size_expr, src_expr)
+        extra = {"check": "length", "data": size.taint, "blame": blame}
         if isinstance(bare, ir.Field):
             extra["field"] = self.e.field_key(bare)
         rooms = [self.e.room(p) for p in self.e.targets(dst)] if dst is not None else []
@@ -426,6 +487,8 @@ class Rules:
             # the check would have been too loose even without wrapping.
             if size.taint <= seen.taint and (limit is None or room is None or limit <= room):
                 return
+        if "GIVEN" in size.labels and room is None and not size.labels & {"UNDER", "WRAP"}:
+            return  # the caller's own count for the caller's own buffer
         note = f"{ins.name}() uses {name} as its byte count"
         if "UNDER" in size.labels:
             self.report("length-overflow", ins.pos, f"{name} is the result of a subtraction that can go below zero", size,
@@ -462,7 +525,7 @@ class Rules:
                     return
                 self.report("tainted-length", ins.pos, f"{name} can reach past the end of {show(src_expr).lstrip('&')}, "
                             f"which is {min(have)} bytes, and copy out what follows", size, note, cwe=126,
-                            **extra)
+                            **{**extra, "blame": (size_expr, src_expr)})
 
     def _apart(self, ins, dst: Value, size: Value, size_expr) -> None:
         """Offset and length each have a limit, but nothing limits their sum."""
@@ -484,7 +547,7 @@ class Rules:
             return
         rule = "length-overflow" if dst.labels & {"WRAP", "UNDER"} else "tainted-length"
         self.report(rule, ins.pos, f"{show(expr)} points wherever the sender chooses", dst,
-                    f"{ins.name}() writes there", check="length", data=dst.taint)
+                    f"{ins.name}() writes there", check="length", data=dst.taint, blame=(expr,))
 
     def index(self, e: Deref, i: Value, st: State, write: bool) -> None:
         pt = e.ptr.type
@@ -493,6 +556,8 @@ class Rules:
         if not sizes or step is None:
             return
         name = show(e.index)
+        if "GIVEN" in i.labels and None in sizes:
+            return
         self.saw("length", self.e.position, f"{show(e)} indexed by {name}")
         if None in sizes:
             if not write or i.capped or (i.hi is not None and i.hi < 256):
@@ -502,16 +567,30 @@ class Rules:
             count = min(sizes) // step
             if i.hi is not None and i.hi < count and (i.lo or 0) >= 0:
                 return
-            if "VAGUE" in i.labels:
+            if "VAGUE" in i.labels and not i.labels & {"SIGN", "UNDER", "WRAP"}:
                 return
             what = f"but the array has {count} elements"
         signed_only = i.capped and i.lo is not None and i.lo < 0 and None not in sizes and i.hi < count
-        self.report("signed-length" if signed_only else "tainted-length", self.e.position,
+        rule = "signed-length" if signed_only or "SIGN" in i.labels else \
+            "length-overflow" if i.labels & {"UNDER", "WRAP"} else "tainted-length"
+        if rule != "tainted-length" and not signed_only:
+            what += ", and its limit can " + ("be negative" if rule == "signed-length" else "wrap around")
+        self.report(rule, self.e.position,
                     f"{name} indexes {show(e.ptr)} {what}", i, f"{show(e)} is {'written' if write else 'read'}",
-                    cwe=0 if signed_only else 787 if write else 125, check="length", data=i.taint)
+                    cwe=0 if rule != "tainted-length" else 787 if write else 125, check="length", data=i.taint)
 
     def store(self, ins: Assign, v: Value, st: State) -> None:
         dst = ins.dst
+        if isinstance(dst, ir.Field):
+            at, top = (self.e.frame.fn.name, self.e.field_key(dst)), v.hi if v.hi is not None else dst.type.range[1]
+            self.field_tops[at] = max(top, self.field_tops.get(at, 0))
+        inner = dst.base if isinstance(dst, ir.Field) else None
+        while inner is not None:  # table[slot].field = ...
+            if isinstance(inner, Deref) and inner.index is not None:
+                i = self.e.eval(inner.index, st)
+                if i.taint:
+                    self.index(inner, i, st, write=True)
+            inner = inner.base if isinstance(inner, ir.Field) else None
         if isinstance(dst, Deref):
             i = self.e.eval(dst.index, st) if dst.index is not None else None
             if i is not None and i.taint:
@@ -521,10 +600,12 @@ class Rules:
                 if i is not None and v.taint:
                     self._until_told(ins, dst, i, v, st)
         name = next(iter(ir.names_in(dst)), "")
-        if "WEAKRNG" in v.labels and self.e.apis.is_a("security_value", name) \
+        clock = "TIME" in v.labels and not v.labels & {"RNG", "STORED", "SECRET"} and not words(name) & CLOCKISH
+        if ("WEAKRNG" in v.labels or clock) and self.e.apis.is_a("security_value", name) \
                 and (words(name) >= {"session", "id"} or not self.e.apis.is_a("not_secret", name)):
             self._weak_random(ins.pos, show(dst), v)
-        if v.taint and "PLAIN" in v.labels and _is_global(dst, self.e.frame.fn.name):
+        if v.taint and "PLAIN" in v.labels and (_is_global(dst, self.e.frame.fn.name) or isinstance(dst, Deref)
+                                                and _is_global(_strip(dst.ptr), self.e.frame.fn.name)):
             self.report("unauth-crypto", ins.pos, f"{show(dst)} is set from decrypted data that nothing has authenticated",
                         v, "takes effect here", check="tamper", data=v.taint)
 
@@ -537,9 +618,13 @@ class Rules:
         for (fn, _), trip in (st.objs.get("!trip") or {}).items():
             if fn != mine or not trip.taint or trip.lo != 1:
                 continue
-            self.report("tainted-length", ins.pos, f"{trip.region} decides how many bytes are stored through "
+            if "GIVEN" in trip.labels and None in [self.e.whole(p) for p in ptrs]:
+                continue
+            rule = "signed-length" if "SIGN" in trip.labels else \
+                "length-overflow" if trip.labels & {"UNDER", "WRAP"} else "tainted-length"
+            self.report(rule, ins.pos, f"{trip.region} decides how many bytes are stored through "
                         f"{show(dst.ptr)} and is never checked", trip, f"{show(dst)} is written", check="length",
-                        data=trip.taint)
+                        data=trip.taint, blame=(dst.ptr, self.trips.get((fn, _))))
             return
 
     def _until_told(self, ins: Assign, dst: Deref, i: Value, v: Value, st: State) -> None:
@@ -562,23 +647,59 @@ class Rules:
         text = self.e.pointee(v, st)
         if text.taint:
             self.report("format-string", ins.pos, f"{show(e)} comes from {self._where_from(text)} and is used as the "
-                        f"format of {ins.name}()", text, f"{ins.name}() interprets it", data=text.taint)
+                        f"format of {ins.name}()", text, f"{ins.name}() interprets it", data=text.taint, blame=(e,))
 
     def weak(self, ins: Call, what: str) -> None:
         self.report("weak-crypto", ins.pos, f"{ins.name}() {what}")
 
-    def tag_length(self, ins: Call, v: Value | None) -> None:
+    def tag_length(self, ins: Call, v: Value | None, expr: Expr | None = None) -> None:
         if v is not None and v.exact is not None and 0 < v.exact < MIN_TAG:
-            self.report("weak-crypto", ins.pos, f"the tag is cut to {v.exact} bytes, short enough to guess")
+            self.report("weak-crypto", ins.pos, f"the tag is cut to {v.exact} bytes, short enough to guess",
+                        blame=(expr,))
 
-    def string_copy(self, ins: Call, dst: Value, src_ptr: Value, src: Value) -> None:
+    def string_copy(self, ins: Call, dst: Value, src_ptr: Value, src: Value, st: State) -> None:
         have = [self.e.whole(p) for p in self.e.targets(src_ptr)]
         room = [self.e.room(p) for p in self.e.targets(dst)]
+        short = [st.get(("!short", *p.loc)) for p in self.e.targets(src_ptr)]
+        if short and room and None not in short and None not in room and max(s.hi for s in short) < min(room):
+            return  # strlen() of it was checked
         if have and room and None not in have and None not in room and max(have) <= min(room):
             return
         if src.taint and dst.ptrs:
             self.report("tainted-length", ins.pos, f"{ins.name}() copies outside data until it finds a zero byte", src,
                         f"{ins.name}() has no length argument", check="length", data=src.taint)
+
+    def weak_seed(self, ins: Call, expr: Expr, v: Value) -> None:
+        self.report("weak-rng", ins.pos, f"{ins.name}() is seeded with {show(expr).lstrip('&')}, which can be predicted", v,
+                    "seeds the generator")
+
+    def block_by_block(self, ins: Call, src: Value, dst: Value) -> None:
+        """The bare cipher in a loop that walks over both buffers is ECB. In CTR the input
+        stays put, in CBC-MAC the output does."""
+        def moves(v):
+            return bool(v.ptrs) and any(p.off is None for p in v.ptrs)
+        if self.e.frame.final and _in_loop(self.e.frame.fn, self.e.frame.block) and moves(src) and moves(dst):
+            self.weak(ins, "is applied to each block on its own, which is ECB: equal blocks stay equal")
+
+    def handed_on(self, ins: Call, args: list[Value], st: State) -> None:
+        """Data goes to code outside the program between the check and the test of its result."""
+        waiting = st.objs.get("!verified")
+        if not waiting or st.fact("!tested") or "!tested" not in st.objs or not ins.name \
+                or self.e.apis.guess(ins.name) is not None \
+                or self.e.project.function(ins.name, self.e.frame.fn.file) is not None:
+            return
+        for a, v in zip(ins.args, args):
+            if not v.ptrs:
+                continue
+            data = self.e.pointee(v, st)
+            for (o,), cell in waiting.items():
+                if o in data.taint and o not in self.e.cleaned(st):
+                    for pos in sorted(cell.checks, key=lambda p: (p.file, p.line)):
+                        if pos in self.e.checks:
+                            name = self.e.checks[pos][0]
+                            self.report("verify-ignored", pos, f"{show(a)} is passed to {ins.name}() before the result of "
+                                        f"{name}() is looked at", data, f"checked by {name}()", check="tamper", data=data.taint)
+                            return
 
     def allocation(self, ins: Call, size: Value, expr: Expr) -> None:
         if size.taint and size.labels & {"WRAP", "UNDER"}:
@@ -589,6 +710,7 @@ class Rules:
 
     def function_done(self, frame, states: list[State]) -> None:
         self._early_exit_compare(frame.fn, states)
+        self._one_byte_at_a_time(frame.fn)
         reported = set()
         for st in states:
             for (pos, *_), cell in (st.objs.get("!sent") or {}).items():
@@ -598,7 +720,43 @@ class Rules:
                 if any(s.fact("!maced", x) for s in states for x in sites):
                     continue
                 reported.add(pos)
+                made = sorted({s[0] for s in sites if s[-1] == "ciphertext"}, key=lambda p: (p.file, p.line))
+                known = {s.pos.line for s in cell.trace}
+                cell = cell.but(trace=(*(Step(p, "encrypted here with no tag") for p in made if p.line not in known), *cell.trace))
                 self.report("unauth-crypto", pos, "ciphertext is sent without a MAC or tag", cell)
+
+    def _one_byte_at_a_time(self, fn: ir.Function) -> None:
+        """A parser called once per byte: `f->buf[f->pos++] = c` until `f->pos == f->len`.
+        No single call goes round a loop, so look at what limits pos and what limits len."""
+        key = self.e.field_key
+        limits: dict[tuple, list] = {}
+        for b in fn.blocks:
+            c = getattr(b.end, "cond", None)
+            if isinstance(c, Bin) and c.op in COMPARE:
+                for x, y in ((_strip(c.a), _strip(c.b)), (_strip(c.b), _strip(c.a))):
+                    if isinstance(x, ir.Field):
+                        limits.setdefault(key(x), []).append(y)
+        for b in fn.blocks:
+            copies = {}
+            for i in b.instrs:
+                if not isinstance(i, Assign):
+                    continue
+                if isinstance(i.dst, ir.Var) and isinstance(i.src, ir.Field):
+                    copies[i.dst] = i.src
+                at = copies.get(i.dst.index, i.dst.index) if isinstance(i.dst, Deref) else None
+                if not isinstance(at, ir.Field) or isinstance(i.src, Const) or i.dst.ptr.type.kind != "array":
+                    continue
+                room, until = i.dst.ptr.type.count, limits.get(key(at), [])
+                if not room or not until or not all(isinstance(u, ir.Field) for u in until) \
+                        or key(at) in self.e.bounded_fields:
+                    continue
+                for u in until:
+                    top = self.field_tops.get((fn.name, key(u)), 0)
+                    if key(u) not in self.e.bounded_fields and (top is None or top > room):
+                        self.report("tainted-length", i.pos, f"{show(at)} counts up to {show(u)}, which is taken from the "
+                                    f"input as it is, but {show(i.dst.ptr)} has {room} elements", None,
+                                    f"{show(i.dst)} is written", check="length")
+                        return
 
     def _early_exit_compare(self, fn: ir.Function, states: list[State]) -> None:
         """for (...) if (a[i] != b[i]) return 0; on a secret, written by hand."""
@@ -641,7 +799,19 @@ class Rules:
                                    [Step(pos, f"{name}() result goes unused")], 252, {"check": "tamper"},
                                    frozenset(o.site[-1] for o in ids)))
         findings = findings + ignored + self._constants_never_used()
+        for f in findings:
+            if f.rule == "verify-after-use":
+                f.function = _enclosing(e, f.pos)  # where it is written, not where it is checked
         root_causes = [f for f in findings if f.rule in ("verify-ignored", "verify-after-use")]
+        # A counter that starts over at boot is fine beside a number that does not.
+        lasting = {f"={obj}" for obj, ls in e.global_labels.items() if ls & {"STORED", "FROMFLASH", "RNG"}}
+        findings = [f for f in findings if not f.extra.pop("beside", NONE) & lasting]
+        twice = {f.pos for f in findings if f.rule == "verify-after-use"}
+        findings = [f for f in findings if f.rule != "verify-toctou" or f.pos not in twice]
+        # Starting what was just programmed unchecked is the same bug a second time.
+        programmed = [f for f in findings if f.rule == "unverified-image" and f.extra.get("flash")]
+        findings = [f for f in findings if f.rule != "unverified-image" or f.extra.get("flash")
+                    or not any(f.data & p.data and e.related(f.function, p.function) for p in programmed)]
         for f in findings:
             where = e.bounded_fields.get(f.extra.pop("field", None))
             if where is not None and _enclosing(e, where) != f.function:
@@ -668,7 +838,8 @@ class Rules:
             if old is None or (f.pos.line < old.pos.line if key[0] in ("tainted-length", "length-overflow", "signed-length")
                                else len({s.pos.file for s in f.steps}) > len({s.pos.file for s in old.steps})):
                 best[key] = f
-        return sorted(best.values(), key=lambda f: (f.pos.file, f.pos.line, f.rule))
+        once = {(f.rule, f.pos.file, f.pos.line): f for f in reversed(best.values())}
+        return sorted(once.values(), key=lambda f: (f.pos.file, f.pos.line, f.rule))
 
     def _constants_never_used(self) -> list[Finding]:
         """Key-looking tables whose use we cannot see: by name and by how random they look."""
@@ -695,6 +866,9 @@ def _dictionary_key(e: Expr, name: str) -> bool:
     return name.lower() in ("key", "keys", "token", "tag") and t is not None and t.kind == "int" \
         and t.bits == 8 and t.signed
 
+
+def _by(ins: Call | Assign) -> str:
+    return f"{ins.name}()" if isinstance(ins, Call) else f"a store through {show(ins.dst.ptr)}"
 
 def _strip(e: Expr) -> Expr:
     while isinstance(e, Cast):

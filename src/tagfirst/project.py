@@ -107,6 +107,7 @@ class Project:
         self.layout = Layout()
         self.macros: dict[str, list[Macro]] = {}
         self.typedefs: dict[str, CType] = {}
+        self.struct_names: dict[str, str] = {}  # tag -> typedef name, which is what people read
         self.enums: dict[str, int | None] = {}
         self.globals: dict[str, list[Global]] = {}
         self.functions: dict[str, list[FuncDef]] = {}
@@ -233,6 +234,8 @@ class Project:
             name, t = self.declarator(decl, base, file)
             if name and t.kind != "unknown":
                 self.typedefs[name] = t
+                if t.kind == "struct":
+                    self.struct_names.setdefault(t.tag, name)
 
     def _add_globals(self, node: Node, file: str) -> None:
         base = self.base_type(node, file)

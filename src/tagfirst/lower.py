@@ -136,6 +136,53 @@ class Lowerer:
         self.fn.order = order[::-1]
         self.fn.loop_heads = heads
         self.find_dead()
+        self.find_aliases()
+        self.fn.clears = self.find_clearing()
+
+    def find_aliases(self) -> None:
+        params = {p.obj for p in self.fn.params}
+        sources: dict[str, list] = {}
+        for b in self.blocks:
+            for ins in b.instrs:
+                if isinstance(ins, Assign) and isinstance(ins.dst, Var):
+                    sources.setdefault(ins.dst.obj, []).append(ins.src)
+        for obj, found in sources.items():
+            # `p++` is not a new source; it still walks over what the caller passed.
+            found = {ir.handed_in(e) for e in found} - {obj}
+            if len(found) == 1 and obj not in params:
+                self.fn.aliases[obj] = found.pop()
+        for obj in list(self.fn.aliases):
+            at, hops = obj, 0
+            while at in self.fn.aliases and hops < 8:
+                at, hops = self.fn.aliases[at], hops + 1
+            if at in params:
+                self.fn.aliases[obj] = at
+            else:
+                self.fn.aliases[obj] = ""
+
+    def find_clearing(self) -> tuple[int, bool] | None:
+        """Recognise a function that does nothing but write zeros through one pointer parameter."""
+        order = [p.obj for p in self.fn.params]
+        found = set()
+        for b in self.blocks:
+            for ins in b.instrs:
+                if isinstance(ins, Call):
+                    return None
+                if not isinstance(ins, Assign) or isinstance(ins.dst, Var):
+                    continue
+                if not (isinstance(ins.dst, Deref) and isinstance(ins.src, Const) and ins.src.value == 0):
+                    return None
+                obj = ir.handed_in(ins.dst.ptr)
+                at = self._behind_temp(obj, order)
+                if at is None:
+                    return None
+                inner = ins.dst.ptr.type.inner
+                found.add((at, bool(inner is not None and inner.volatile)))
+        return found.pop() if len(found) == 1 and self.fn.loop_heads else None
+
+    def _behind_temp(self, obj: str | None, params: list[str]) -> int | None:
+        obj = obj if obj in params else self.fn.aliases.get(obj)
+        return params.index(obj) if obj in params else None
 
     def find_dead(self) -> None:
         """Work out, for each block, which numbers and pointers are never read again.
@@ -702,7 +749,30 @@ class Lowerer:
         self.cur = after
         return t
 
+    def _smaller_of(self, n: Node) -> Expr | None:
+        """`a < b ? a : b`, usually from a MIN macro."""
+        def bare(x):
+            while x is not None and x.type == "parenthesized_expression":
+                x = x.named_children[0]
+            return x
+        c, yes, no = (bare(n.child_by_field_name(f)) for f in ("condition", "consequence", "alternative"))
+        if c is None or yes is None or no is None or c.type != "binary_expression":
+            return None
+        op = text(c.child_by_field_name("operator"))
+        one, two = bare(c.child_by_field_name("left")), bare(c.child_by_field_name("right"))
+        same = ["".join(text(x).split()) for x in (one, two, yes, no)]
+        if op in (">", ">="):
+            same[:2] = same[1::-1]
+            one, two = two, one
+        if op not in ("<", "<=", ">", ">=") or same[:2] != same[2:]:
+            return None
+        a, b = self.expr(one), self.expr(two)
+        return Bin("min", a, b, type=binary_type("+", a.type, b.type))
+
     def x_conditional_expression(self, n: Node) -> Expr:
+        smaller = self._smaller_of(n)
+        if smaller is not None:
+            return smaller
         yes, no, after = self.new_block(), self.new_block(), self.new_block()
         self.condition(n.child_by_field_name("condition"), yes, no)
         self.cur = yes

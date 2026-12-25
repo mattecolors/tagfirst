@@ -10,10 +10,10 @@ from __future__ import annotations
 
 import heapq
 import sys
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from . import ir
-from .apis import Apis
+from .apis import Apis, Spec, words
 from .ctype import INT, CType
 from .ctype import UNKNOWN as UNKNOWN_TYPE
 from .domain import (ABSENT_FACT, MAX_LOC, NONE, UNKNOWN, Case, Loc, Origin, Ptr, State, Step,
@@ -58,6 +58,7 @@ class Frame:
     findings: list = field(default_factory=list)
     kinds: set = field(default_factory=set)
     exit: State | None = None
+    block: int = 0
 
 
 class Engine:
@@ -80,6 +81,8 @@ class Engine:
         self.locals_: set[str] = set()
         self.bounded_fields: dict[tuple[str, str], Pos] = {}  # struct fields some branch limits
         self.wiped_by_hand: set[str] = set()  # objects cleared by a volatile store
+        self.set_elsewhere: set[str] = set()  # numbers in globals that some code assigns
+        self.global_labels: dict[str, set] = {}  # ...and what is known about the values
         self.models = Models(self)
         self.rules = Rules(self)
 
@@ -140,6 +143,8 @@ class Engine:
             fn.globals_used = direct[key]
 
         self.counters = {obj for obj, how in writes.items() if "step" in how and how <= {"step", "const"}}
+        numbers = {g.obj for gs in self.project.globals.values() for g in gs if g.type.kind == "int"}
+        self.set_elsewhere = {obj for obj, how in writes.items() if "other" in how and obj in numbers}
         self.boot_state, self.any_state = State(), State()
         for g in [g for gs in self.project.globals.values() for g in gs]:
             init, line = None, 0
@@ -163,7 +168,7 @@ class Engine:
         for state, known in ((self.boot_state, True), (self.any_state, const or not writes)):
             if not known:
                 continue
-            state.objs[obj] = {(): Value(0, 0)}
+            state.objs[obj] = {(): Value(0, 0, still=not writes)}
             if init is not None:
                 self.initialize((obj,), t, init, state, pos)
 
@@ -201,15 +206,48 @@ class Engine:
             if p.type.kind == "ptr":
                 target = (p.obj, "*")
                 v = Value(ptrs=frozenset([Ptr(target)]))
-                if not has_caller and self._is_packet(p) and not self.apis.is_a("sends", fn.name):
+                if not has_caller and (self._is_handler(fn, p) or (
+                        self._is_packet(p) and not self.apis.is_a("sends", fn.name))):
                     pos = Pos(fn.file, fn.line, 1)
                     note = f"{fn.name}() is handed {p.name} from outside"
                     o = self.models.origin((f"{fn.file}:{fn.line}:{p.name}",), f"the {p.name} argument", pos)
                     st.put(target, Value(taint=o, origin=o, trace=(Step(pos, note),)))
             st.put((p.obj,), v)
+        self._counts_from_outside(fn, st)
         summary = self.solve(fn, st, 0)
         self.summaries.setdefault((fn.name, fn.file), {})
         return summary.findings
+
+    def _is_handler(self, fn: Function, p: Var) -> bool:
+        """on_write(conn, buf, len): a generic pointer with a length, in a function named for receiving."""
+        inner = p.type.inner
+        if inner is None or not inner.const:
+            return False
+        receives = bool(words(fn.name) & self.apis.names["receives"])
+        if inner.kind == "struct":
+            s = self.layout.structs.get(inner.tag)
+            return receives and s is not None and any("payload" in words(name) for name, _ in s.fields)
+        if inner.kind not in ("int", "void"):
+            return False
+        bluetooth = any(q.type.kind == "ptr" and q.type.inner is not None and q.type.inner.tag == "bt_conn" for q in fn.params)
+        return self.apis.is_a("payload", p.name) and any(self._is_count(q) for q in fn.params) \
+            and (bluetooth or receives)
+
+    @staticmethod
+    def _is_count(p: Var) -> bool:
+        from .rules import LENGTH
+        return p.type.kind == "int" and bool(words(p.name) & LENGTH)
+
+    def _counts_from_outside(self, fn: Function, st: State) -> None:
+        """The length that comes with a packet is as much the sender's choice as the bytes are."""
+        packets = [v for p in fn.params if p.type.kind == "ptr" and (v := st.get((p.obj, "*"))) is not None and v.taint]
+        for p in fn.params if packets else ():
+            if self._is_count(p):
+                pos = Pos(fn.file, fn.line, 1)
+                o = self.models.origin((f"{fn.file}:{fn.line}:{p.name}",), f"the {p.name} argument", pos)
+                v = Value(taint=o, origin=o, labels=frozenset(["GIVEN"]), trace=(
+                    Step(pos, f"{fn.name}() is handed {p.name} from outside"),))
+                st.put((p.obj,), self.convert(v, p.type))
 
     def _is_packet(self, p: Var) -> bool:
         inner = p.type.inner
@@ -278,6 +316,7 @@ class Engine:
     def transfer(self, block: ir.Block, st: State) -> list[tuple[int, State]]:
         """Run one block, updating st, and return the state for each successor."""
         frame = self.frame
+        frame.block = block.id
         for ins in block.instrs:
             if isinstance(ins, Assign):
                 self.assign(ins, st)
@@ -306,6 +345,8 @@ class Engine:
             self._position = end.pos
             v = self.eval(end.cond, st)
             self.consumed |= v.checks
+            if v.checks:
+                st.put(("!tested",), number(1))
             if frame.final:
                 self.rules.branch(end, st)
             out = []
@@ -334,8 +375,11 @@ class Engine:
         sides = [cond.a, cond.b] if isinstance(cond, Bin) and cond.op in COMPARE else [cond]
         for side in sides:
             v = self.eval(side, before)
-            if v.taint and not v.capped and not v.ptrs:
-                st.put(key, Value(1, 1, taint=v.taint, trace=v.trace, region=show(side)))
+            if v.taint and not v.ptrs and (not v.capped or v.labels & {"SIGN", "UNDER", "WRAP"}):
+                # `while (n--)` tests a copy from before the subtraction, so that one is no mistake.
+                odd = {"GIVEN"} if isinstance(side, Var) and side.name[0] == "$" else {"SIGN", "UNDER", "WRAP", "GIVEN"}
+                st.put(key, Value(1, 1, taint=v.taint, labels=v.labels & odd, trace=v.trace, region=show(side)))
+                self.rules.trips[key[1:]] = side
 
     def leave(self, ins: Ret | None, st: State) -> None:
         frame = self.frame
@@ -431,6 +475,8 @@ class Engine:
         if obj[0] == "@":
             v = self.region_content(obj[1:], self.position)
             return narrow(v, loc[1:]) if len(loc) > 1 else v
+        if obj in self.set_elsewhere:
+            return Value(labels=frozenset([f"={obj}"]))  # see Rules.whole_program
         return UNKNOWN
 
     def region_content(self, region: str, pos: Pos | None) -> Value:
@@ -505,7 +551,9 @@ class Engine:
             if e.arrow:
                 at = self.targets(self.eval(e.base, st))
                 owner = e.base.type.inner if e.base.type.is_pointer else None
-                base = [(p.loc, len(at) == 1 and p.off == 0) for p in at]
+                # A header laid over the middle of a buffer keeps its place in it, so that
+                # what a signature covers can still be compared.
+                base = [((*p.loc, p.off) if p.off else p.loc, len(at) == 1 and p.off is not None) for p in at]
             else:
                 owner = e.base.type
                 base = self.places(e.base, st)
@@ -535,6 +583,8 @@ class Engine:
             if part == "*":
                 t = t.inner
                 continue
+            if isinstance(part, int):
+                return None
             if t.kind in ("array", "ptr"):
                 t = t.inner
             t = self.layout.field(t, part)
@@ -608,11 +658,24 @@ class Engine:
             taint=a.taint | b.taint, origin=a.origin | b.origin, hashed=a.hashed | b.hashed,
             labels=a.labels | b.labels, const=a.const and b.const, checks=a.checks | b.checks,
             region=_join_region(a, b), trace=(a if a.taint or not b.taint else b).trace)
+        if e.op == "min":
+            tops = [x.hi for x in (a, b) if x.hi is not None and x.hi < OPAQUE]
+            limited = any(x.capped or not x.taint for x in (a, b))
+            return self.convert(base.but(
+                lo=low_of(a.lo, b.lo) if None not in (a.lo, b.lo) else None, hi=min(tops, default=None), capped=limited,
+                labels=base.labels - {"WRAP", "UNDER", "SUB"} if limited else base.labels), e.type)
         if a.exact is not None and b.exact is not None and max(a.exact, b.exact) < OPAQUE:
             x = fold_binary(e.op, a.exact, b.exact)
             if x is not None:
                 return self.convert(base.but(lo=x, hi=x), e.type)
         cases = self._map_cases(e.op, a, b)
+        if e.op == "-":
+            pa, pb = self.places(e.a, st), self.places(e.b, st)
+            if len(pa) == len(pb) == 1 and st.fact("!le", pb[0][0], pa[0][0]):
+                # What is left of a after taking b out of it lies between 0 and a, whoever chose b.
+                return self.convert(base.but(
+                    lo=0, hi=a.hi, taint=a.taint, capped=a.capped or not a.taint, trace=a.trace,
+                    labels=base.labels - {"SUB", "UNDER", "SIGN", "WRAP"}), e.type)
         if None in (a.lo, a.hi, b.lo, b.hi) or max(a.hi, b.hi) >= OPAQUE:
             return base.but(cases=cases)
         lo, hi, label = self._arith(e, a, b, st)
@@ -769,6 +832,12 @@ class Engine:
         while True:
             if isinstance(e, Cast) and e.type.kind == "int" and e.a.type.kind == "int":
                 inner = self.eval(e.a, st)
+                if not e.type.signed and e.a.type.signed and op in ("<", "<=", "==") and other.hi is not None \
+                        and other.hi <= e.a.type.range[1] and (other.capped or not other.taint):
+                    # (unsigned)n < 32 also rules out negative n.
+                    self._bound(e.a, ">=", number(0), st)
+                    e = e.a
+                    continue
                 if inner.lo is None or inner.hi is None or inner.hi > e.type.range[1] \
                         or (inner.lo < 0 and not e.type.signed):
                     return
@@ -785,6 +854,15 @@ class Engine:
                     # and failed this test.
                     self._bound(e.a, ">=", number(-k), st)
                 e = e.a
+            elif isinstance(e, Bin) and e.op == "+" and not e.type.is_pointer and op in ("<", "<=", "==") \
+                    and other.hi is not None and other.hi < OPAQUE and (other.capped or not other.taint):
+                # a + b <= n and neither is negative, so each of them is at most n.
+                one, two = self.eval(e.a, st), self.eval(e.b, st)
+                if "WRAP" not in self.eval(e, st).labels and min(one.lo if one.lo is not None else -1,
+                                                                 two.lo if two.lo is not None else -1) >= 0:
+                    self._bound(e.a, op, number(other.hi - two.lo), st)
+                    self._bound(e.b, op, number(other.hi - one.lo), st)
+                return
             else:
                 break
         if not isinstance(e, (Var, Field, Deref)) or e.type.is_pointer:
@@ -815,10 +893,14 @@ class Engine:
                     self.bounded_fields.setdefault(self.field_key(e), self._position)
                 if lo is not None and lo >= 0:
                     new = new.but(labels=new.labels - {"UNDER", "WRAP", "SUB", "SIGN"})
-            elif not v.taint and v.exact is None:
+                if other.taint and self._counts_up(v, op) and not isinstance(e, Field):
+                    # `i < n` with a limited n: i is chosen from outside too, within that limit.
+                    new = new.but(taint=other.taint, origin=v.origin | other.origin, trace=other.trace,
+                                  labels=new.labels | (other.labels & {"WRAP", "UNDER", "SIGN", "VAGUE", "GIVEN"}))
+            elif self._counts_up(v, op):
                 # An index that runs up to an outside value is itself chosen from outside.
                 new = new.but(taint=other.taint, capped=False, origin=v.origin | other.origin, trace=other.trace,
-                              labels=v.labels | (other.labels & {"WRAP", "UNDER"}))
+                              labels=v.labels | (other.labels & {"WRAP", "UNDER", "SIGN", "GIVEN"}))
         if op in (">", ">=") and lo is not None and lo >= 0:
             new = new.but(labels=new.labels - {"SUB"})
         if v.cases:
@@ -828,7 +910,14 @@ class Engine:
                 if len(keep) < len(v.cases) and all(c.lo is not None and c.hi is not None for c in keep):
                     new = new.but(lo=min(c.lo for c in keep), hi=max(c.hi for c in keep))
                 new = new.but(cases=tuple(keep) if len(keep) > 1 else ())
+        if new.region and new.region[0] == "#" and new.capped and new.hi is not None:
+            for p in self.models.measured[new.region]:
+                st.put(("!short", *p.loc), Value(0, new.hi, still=True))
         st.put(loc, new)
+
+    def _counts_up(self, v: Value, op: str) -> bool:
+        """The loop test `i < n`, where i is not from outside but n is."""
+        return not v.origin and v.exact is None and op != "==" and self.frame.block in self.frame.fn.loop_heads
 
     @staticmethod
     def field_key(e: Field) -> tuple[str, str]:
@@ -901,11 +990,18 @@ class Engine:
         local = isinstance(dst, Var) and dst.obj.startswith(self.frame.fn.name + "::")
         if not local:
             self.consumed |= v.checks
+            if isinstance(dst, Var) and dst.obj in self.set_elsewhere:
+                self.global_labels.setdefault(dst.obj, set()).update(v.labels)
         stepping = isinstance(ins.src, Bin) and ins.src.a == dst  # x += n, a running position
         if "WRAP" in v.labels and (stepping or not local):
             v = v.but(labels=v.labels - {"WRAP"})
         if self.frame.final:
             self.rules.store(ins, v, st)
+        if isinstance(dst, Deref) and (v.origin or v.taint):
+            at = self.eval(dst.ptr, st)
+            if at.region and self.apis.region_is("boot", at.region):
+                self.models.program(ins, at.region, v, st, dst.ptr)
+                return
         self.store(dst, v, st)
 
     def store(self, dst: Expr, v: Value, st: State) -> None:
@@ -983,7 +1079,10 @@ class Engine:
     def call(self, ins: Call, st: State) -> State | None:
         self._position = ins.pos
         args = [self.eval(a, st) for a in ins.args]
-        spec = self.apis.find(ins.name, len(args)) if ins.name else None
+        if any(v.checks for v in args):
+            st.put(("!tested",), number(1))  # by whatever is being called
+        generic = ins.target is not None and "_" not in ins.name  # ops->read is not read()
+        spec = self.apis.find(ins.name, len(args)) if ins.name and not generic else None
         if spec is not None:
             return self.models.apply(spec, ins, args, st)
         if ins.target is not None:
@@ -994,7 +1093,12 @@ class Engine:
             if guess is not None and not (guess.kind == "verify" and self._is_macro(ins.name)):
                 return self.models.apply(guess, ins, args, st)
             return self.unknown_call(ins, args, st)
-        return self.invoke(self.functions[(d.name, d.file)], ins, args, st)
+        fn = self.functions[(d.name, d.file)]
+        if fn.clears is not None and fn.clears[0] < len(args):
+            at, kept = fn.clears
+            return self.models.apply(Spec(kind="wipe", names=(), out=at) if kept else
+                                     Spec(kind="memset", names=(), out=at), ins, args, st)
+        return self.invoke(fn, ins, args, st)
 
     def _is_macro(self, name: str) -> bool:
         """A macro we failed to expand may well test the result inside itself."""
@@ -1017,11 +1121,22 @@ class Engine:
         if v.ptrs and self.pointee(v, st).taint:
             return self.models.boot(ins, v, st)  # calling into a buffer filled from outside
         guess = self.apis.guess(ins.name) if ins.name else None
+        slot = _uncast(ins.target)
+        slot = slot.ptr if isinstance(slot, Deref) and slot.index is None else slot
+        if guess is None and isinstance(slot, Field):
+            # flash->ops.write(...): the table and the slot together say what it does.
+            tag = self.field_key(slot)[0]
+            ins = replace(ins, name="_".join((self.project.struct_names.get(tag, tag), *reversed(ir.names_in(slot)))))
+            guess = self.apis.guess(ins.name)
+            if guess is not None and guess.kind == "flash_read" and not guess.external:
+                guess = Spec({**guess, "external": True})  # reads through a driver come from another chip
         if guess is not None:
             return self.models.apply(guess, ins, args, st)
         return self.unknown_call(ins, args, st)
 
     def unknown_call(self, ins: Call, args: list[Value], st: State) -> State:
+        if self.frame.final:
+            self.rules.handed_on(ins, args, st)
         for a, v in zip(ins.args, args):
             self.consumed |= v.checks
             if a.type.inner is not None and a.type.inner.const:
@@ -1038,7 +1153,7 @@ class Engine:
             return
         n = len(p.loc) - 1
         st.objs[p.loc[0]] = {
-            path: v.but(lo=None, hi=None, const=False, used=NONE, cases=(), lit=None, region=None)
+            path: v.but(lo=None, hi=None, const=False, still=False, used=NONE, cases=(), lit=None, region=None)
             if path[:n] == p.loc[1:] else v for path, v in cells.items()}
 
     def result(self, ins: Call, v: Value, st: State) -> None:
@@ -1068,7 +1183,7 @@ class Engine:
             summary = cache[key] = self.solve(fn, entry, frame.depth + 1)
         frame.kinds |= summary.kinds
         if frame.final:
-            frame.findings += summary.findings
+            frame.findings += [self.rules.lift(f, fn, ins) if f.passed else f for f in summary.findings]
         if summary.exit is None:
             return None
         self._position = ins.pos
@@ -1109,6 +1224,10 @@ class Engine:
         exit = self._rename_sites(summary, ins.pos)
         local = fn.name + "::"
         out = st.copy()
+        flashed = exit.objs.get("!flashed")
+        if flashed:
+            exit = exit.copy()
+            exit.objs["!flashed"] = {self._from_here(k, fn, ins): v for k, v in flashed.items()}
         for obj, cells in exit.objs.items():
             if not obj.startswith(local) and obj not in ("!le", "!trip", "!sum"):
                 out.objs[obj] = cells
@@ -1149,6 +1268,13 @@ class Engine:
         self.result(ins, self.rules.returned(fn, ins, ret, summary.kinds), out)
         self.sweep(out)
         return out
+
+    def _from_here(self, key: Loc, fn: Function, ins: Call) -> Loc:
+        """A flash write whose address the caller chose counts as done at the call, as in Rules.lift."""
+        if len(key) == 1:
+            return key
+        i = next((i for i, p in enumerate(fn.params) if p.obj == key[1]), None)
+        return (ins.pos, *self.rules.passed_in(ins.args[i])) if i is not None and i < len(ins.args) else key
 
     def _rename_sites(self, summary: Summary, pos: Pos) -> State:
         """Two calls to the same read helper bring in different bytes, so tell them apart."""
@@ -1209,6 +1335,8 @@ def high_of(a: int | None, b: int) -> int:
 
 
 def _join_region(a: Value, b: Value) -> str | None:
+    if "#" in (a.region or "") + (b.region or ""):
+        return None  # a string length stops being one once something is added to it
     if not (a.region and b.region) or a.region == b.region:
         return a.region or b.region
     if b.region in a.region or a.region.count("+") >= 2:

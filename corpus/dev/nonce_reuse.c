@@ -37,12 +37,12 @@ void bad_loop_outside(Aes *aes, uint8_t blocks[8][64], uint8_t *out, uint8_t *ta
 }
 
 static void seal(Aes *aes, const uint8_t *iv, const uint8_t *msg, uint8_t *out, uint8_t *tag) {
-    wc_AesGcmEncrypt(aes, out, msg, 64, iv, 12, tag, 16, NULL, 0); // expect: nonce-reuse
+    wc_AesGcmEncrypt(aes, out, msg, 64, iv, 12, tag, 16, NULL, 0);
 }
 
 void bad_constant_through_helper(Aes *aes, const uint8_t *msg, uint8_t *out, uint8_t *tag) {
     uint8_t iv[12] = {0};
-    seal(aes, iv, msg, out, tag);
+    seal(aes, iv, msg, out, tag); // expect: nonce-reuse
 }
 
 void ok_random_each_time(Aes *aes, uint8_t blocks[8][64], uint8_t *out, uint8_t *tag) {
