@@ -59,7 +59,7 @@ There are three sets of labelled cases. A finding counts only if it names the ri
 | `corpus/heldout`, first run | 23 | 12 | 0.85 | 0.74 |
 | `corpus/dev` | 65 | 55 | 1.00 | 1.00 |
 
-The dev set was used while writing the rules, so it only shows that nothing has regressed. The heldout set was written after the rules were first finished (git tag `rules-frozen`), but the analyzer was changed after its first run and now scores 1.00 and 0.83 on it, so it no longer counts as unseen. The fresh set was written and committed after that last change and has been run against it without further tuning. All three were written for this project and are small, so read them as a rough guide.
+The dev set was used while writing the rules, so it only shows that nothing has regressed. The heldout set was written after the rules were first finished (commit `38bd1e6`), but the analyzer was changed after its first run and now scores 1.00 and 0.83 on it, so it no longer counts as unseen. The fresh set was written and committed after that last change and has been run against it without further tuning. All three were written for this project and are small, so read them as a rough guide.
 
 The three misses in the fresh set: a `static const` nonce with no initializer, which C sets to zero; an image written to flash with no signature check when it arrives through a shared global struct; and an unsigned subtraction reported at the line that uses the result instead of the line that wraps, which also accounts for the one false positive.
 

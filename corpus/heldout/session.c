@@ -1,4 +1,4 @@
-/* Written after the tag rules-frozen. The analyzer changed after these were first run. */
+/* Written after commit 38bd1e6. The analyzer changed after these were first run. */
 #include "../dev/fw.h"
 
 typedef enum { MSG_OK = 0, MSG_BAD_TAG = 3, MSG_SHORT = 4 } msg_status_t;
